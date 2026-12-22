@@ -817,10 +817,7 @@ fun PageLevelReaderHost(
             val hit = layout.findColumnByPixel(hitX, hitY)
             val cp = hit?.column?.chapterPosition ?: hit?.line?.firstChapterPos
             if (cp != null) {
-                // 精确命中落空时按触摸容差重找：注号是缩小的上标，点不中就会
-                // fallthrough 成翻页。详见 linkNearPixel。
-                val link = layout.linkAt(cp)
-                    ?: layout.linkNearPixel(hitX, hitY, with(density) { LINK_HIT_TOLERANCE_DP.dp.toPx() })
+                val link = layout.linkNearPixel(hitX, hitY, with(density) { LINK_HIT_TOLERANCE_DP.dp.toPx() })
                 if (link != null) {
                     onLinkTap(link.href, offset)
                     consumed = true

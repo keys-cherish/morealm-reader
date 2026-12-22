@@ -406,9 +406,9 @@ class AppPreferences @Inject constructor(
     val pageTurnMode: Flow<String> = context.dataStore.data
         .map { it[Keys.PAGE_TURN_MODE] ?: "swipe_lr" }
 
-    /** 阅读方向：horizontal（默认）/ vertical_rl。详见 [Keys.READING_DIRECTION]。 */
-    val readingDirection: Flow<String> = context.dataStore.data
-        .map { it[Keys.READING_DIRECTION] ?: "horizontal" }
+    /** Absence means honor the EPUB's own axis. An explicitly selected horizontal mode wins too. */
+    val readingDirectionOverride: Flow<String?> = context.dataStore.data.map { it[Keys.READING_DIRECTION] }
+    val readingDirection: Flow<String> = readingDirectionOverride.map { it ?: "horizontal" }
 
     val fullscreenTap: Flow<Boolean> = context.dataStore.data
         .map { it[Keys.FULLSCREEN_TAP] ?: false }

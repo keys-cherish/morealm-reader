@@ -540,8 +540,8 @@ internal fun drawScrollPageOnCanvas(
     // 链接可解析性：着色与虚线共用同一判定 —— 目标确认可解析才提示（着链接色 + 虚线），
     // 死链完全不提示（与点击端「未找到链接目标」同一语义源）。判定异步完成前按普通文字画。
     val resolvableLinkRanges = LinkTargetResolvability.resolvableRangesFor(page.chapterIndex)
-    fun cpIsResolvableLink(cp: Int): Boolean =
-        resolvableLinkRanges.any { cp >= it.startCp && cp < it.endCpExclusive }
+    fun cpShowsLinkDecoration(cp: Int): Boolean =
+        resolvableLinkRanges.any { !it.undecorated && cp >= it.startCp && cp < it.endCpExclusive }
     val linkStroke = (contentPaint.textSize * 0.045f).coerceAtLeast(1.5f)
     // 链接虚线段 [left, right, y]，在层 2 逐字符收集、层 3 统一绘制。
     //
@@ -678,12 +678,14 @@ internal fun drawScrollPageOnCanvas(
         }
         val shadowApplied = ts != null && ts.blurRadius >= 1f
         val blockRotationSave = saveScrollLineRotation(nc, page.lines, line)
+        drawEpubListMarker(nc, line, baselineY, paint)
+        drawEpubRuby(nc, line, line.lineTop, paint)
         val lineCells = line.cells
         val lineAtoms = line.atoms
         if (lineCells != null) {
             drawByCells(
-                nc, lineCells, line, paint, defaultColor, textColorByCp, decorBgArgb,
-                ::cpIsResolvableLink,
+                nc, lineCells, line, paint, paragraphColor, textColorByCp, decorBgArgb,
+                ::cpShowsLinkDecoration,
             )
             if (blockRotationSave != null) nc.restoreToCount(blockRotationSave)
             if (paragraphColor != null) paint.color = defaultColor
@@ -692,7 +694,7 @@ internal fun drawScrollPageOnCanvas(
             continue
         }
         if (lineAtoms != null) {
-            drawByAtoms(nc, lineAtoms, line, paint, baselineY, defaultColor, textColorByCp, decorBgArgb, ::cpIsResolvableLink)
+            drawByAtoms(nc, lineAtoms, line, paint, baselineY, paragraphColor, textColorByCp, decorBgArgb, ::cpShowsLinkDecoration)
             if (blockRotationSave != null) nc.restoreToCount(blockRotationSave)
             if (paragraphColor != null) paint.color = defaultColor
             if (shadowApplied) paint.clearShadowLayer()
@@ -722,17 +724,9 @@ internal fun drawScrollPageOnCanvas(
                 }
                 continue
             }
-            // 优先级：用户高亮 > 链接色（脚注号/跳转可辨识，日夜自适应）> CSS char-level 色
             val overrideColor = textColorByCp[col.chapterPosition]
-                ?: when {
-                    col.isLink && cpIsResolvableLink(col.chapterPosition) ->
-                        linkForegroundForReaderBg(decorBgArgb)
-                    // 死链按普通正文色画，不能让 EPUB authored `<a>` 蓝色泄漏成误导提示。
-                    col.isLink -> defaultColor
-                    else -> col.colorArgb?.let {
-                        adaptAuthoredForegroundForReaderBg(it, decorBgArgb, line.blockStyle.backgroundColor)
-                    }
-                }
+                ?: authoredTextColor(col.colorArgb, paragraphColor, decorBgArgb,
+                    line.blockStyle.backgroundColor, col.isLink && cpShowsLinkDecoration(col.chapterPosition))
             // 上下标：sup 上移 0.35×字号 / sub 下移 0.15×字号（宽度缩放已在排版期完成）
             val colBaselineY = when {
                 col.baselineShift > 0 -> baselineY - paint.textSize * 0.35f
@@ -741,7 +735,7 @@ internal fun drawScrollPageOnCanvas(
             }
             // 可解析链接的虚线提示：记下这个字符**实际**的基线，层 3 据此画。
             // 空白列不计入 —— 行尾对齐填充的空格会让虚线拖出一截。
-            if (col.isLink && col.charData.isNotBlank() && cpIsResolvableLink(col.chapterPosition)) {
+            if (col.isLink && col.charData.isNotBlank() && cpShowsLinkDecoration(col.chapterPosition)) {
                 linkDashSegments += floatArrayOf(col.start, col.end, colBaselineY + linkStroke * 1.5f)
             }
             paint.withEpubTypeface(col.fontFamily) {
@@ -780,6 +774,7 @@ internal fun drawScrollPageOnCanvas(
         val linkArgb = (linkForegroundForReaderBg(decorBgArgb) and 0x00FFFFFF) or (0xB3 shl 24)
         val linkDashPaint = underlinePaintFor(linkArgb, Highlight.UNDERLINE_STYLE_DASHED, linkStroke)
         for (range in linkRanges) {
+            if (range.undecorated) continue
             for (line in page.lines) {
                 if (line.lastChapterPos < range.startCp || line.firstChapterPos >= range.endCpExclusive) continue
                 val cells = line.cells ?: continue
@@ -889,7 +884,7 @@ private fun drawByAtoms(
     line: com.morealm.epub.render.ScrollLine,
     basePaint: android.text.TextPaint,
     baselineY: Float,
-    defaultColor: Int,
+    paragraphColor: Int?,
     textColorByCp: Map<Int, Int> = emptyMap(),
     readerBgArgb: Int,
     /** 链接可解析性判定（cp → 是否着链接色）。死链不提示，语义同 columns 路径。 */
@@ -900,6 +895,7 @@ private fun drawByAtoms(
     // startX，CENTER 段（如某仙侠 h2.head「惊蛰」）退化成 left-aligned。
     var x = line.columns.firstOrNull()?.start ?: 0f
     val baseSize = basePaint.textSize
+    val defaultColor = basePaint.color
     var atomStartCp = line.firstChapterPos  // A5 Step 2：atom 起始 cp 用于 textColorByCp 查询
     for (atom in atoms) {
         when (atom) {
@@ -916,15 +912,11 @@ private fun drawByAtoms(
                     scale != 1f -> line.lineTop + basePaint.textSize * 0.8f
                     else -> baselineY
                 }
-                // 链接色 > CSS char-level 色；死链强制回正文色，避免 authored 蓝色误导。
-                val atomOverrideColor = when {
-                    atom.isLink && isCpResolvableLink(atomStartCp) ->
-                        linkForegroundForReaderBg(readerBgArgb)
-                    atom.isLink -> defaultColor
-                    else -> atom.colorArgb?.let {
-                        adaptAuthoredForegroundForReaderBg(it, readerBgArgb, atom.inlineBgArgb)
-                    }
-                }
+                val atomOverrideColor = authoredTextColor(
+                    atom.colorArgb, paragraphColor, readerBgArgb,
+                    atom.inlineBgArgb ?: line.blockStyle.backgroundColor,
+                    atom.isLink && isCpResolvableLink(atomStartCp),
+                )
                 basePaint.withEpubTypeface(atom.fontFamily) {
                     val rotationSave = if (atom.rotationDegrees != 0f) {
                         canvas.save().also {
@@ -1042,12 +1034,13 @@ private fun drawByCells(
     cells: List<com.morealm.epub.render.ScrollLineCell>,
     line: com.morealm.epub.render.ScrollLine,
     basePaint: android.text.TextPaint,
-    defaultColor: Int,
+    paragraphColor: Int?,
     textColorByCp: Map<Int, Int> = emptyMap(),
     readerBgArgb: Int,
     /** 链接可解析性判定，确保 table-cells 路径与 columns/atoms 路径视觉语义一致。 */
     isCpResolvableLink: (Int) -> Boolean = { true },
 ) {
+    val defaultColor = basePaint.color
     val baseSize = basePaint.textSize
     val fontScale = baseSize / 16f
     var atomStartCp = line.firstChapterPos
@@ -1077,16 +1070,13 @@ private fun drawByCells(
                         val hasOverride = if (textColorByCp.isNotEmpty()) {
                             (0 until atom.cpCount).any { textColorByCp.containsKey(atomStartCp + it) }
                         } else false
+                        val atomColor = authoredTextColor(
+                            atom.colorArgb, paragraphColor, readerBgArgb, cell.surfaceFor(atom),
+                            atom.isLink && isCpResolvableLink(atomStartCp),
+                        )
                         if (hasOverride) {
                             var cx = textX
-                            val baseColor = when {
-                                atom.isLink && isCpResolvableLink(atomStartCp) ->
-                                    linkForegroundForReaderBg(readerBgArgb)
-                                atom.isLink -> defaultColor
-                                else -> atom.colorArgb?.let {
-                                    adaptAuthoredForegroundForReaderBg(it, readerBgArgb, cell.surfaceFor(atom))
-                                } ?: defaultColor
-                            }
+                            val baseColor = atomColor ?: defaultColor
                             for (ci in atom.text.indices) {
                                 val cp = atomStartCp + ci
                                 basePaint.color = textColorByCp[cp] ?: baseColor
@@ -1097,15 +1087,6 @@ private fun drawByCells(
                             basePaint.color = defaultColor
                         } else {
                             val origColor = basePaint.color
-                            val atomColor = when {
-                                atom.isLink && isCpResolvableLink(atomStartCp) ->
-                                    linkForegroundForReaderBg(readerBgArgb)
-                                atom.isLink -> defaultColor
-                                atom.colorArgb != null -> adaptAuthoredForegroundForReaderBg(
-                                    atom.colorArgb!!, readerBgArgb, cell.surfaceFor(atom),
-                                )
-                                else -> null
-                            }
                             if (atomColor != null) {
                                 basePaint.color = atomColor
                             }
@@ -1136,6 +1117,19 @@ private fun drawByCells(
             atomStartCp += atom.cpCount
         }
     }
+}
+
+/** A link keeps its authored color; the reader supplies a color for unstyled links. */
+private fun authoredTextColor(
+    inlineColor: Int?,
+    paragraphColor: Int?,
+    readerBgArgb: Int,
+    surfaceArgb: Int?,
+    showLink: Boolean,
+): Int? {
+    if (inlineColor != null) return adaptAuthoredForegroundForReaderBg(inlineColor, readerBgArgb, surfaceArgb)
+    if (paragraphColor != null) return null // already set on the paragraph's paint
+    return if (showLink) linkForegroundForReaderBg(readerBgArgb) else null
 }
 
 /** 判断 [range] 与 page cp 范围是否有重叠（避免 page 外的 cp 也跑 rect 算法）。 */

@@ -33,6 +33,9 @@ internal data class EpubVerticalDocument(val html: String, val baseUrl: String,
                     }
                 }
             }
+            val html = doc.selectFirst("html")
+            val declaredLanguage = html?.attr("lang").orEmpty().ifBlank { html?.attr("xml:lang").orEmpty() }
+            if (declaredLanguage.isNotBlank() && !doc.body().hasAttr("lang")) doc.body().attr("lang", declaredLanguage)
             doc.select("meta[name=viewport]").remove()
             doc.select("img[src]").forEach { image ->
                 val url = image.absUrl("src")

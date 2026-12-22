@@ -304,6 +304,8 @@ fun ChapterPaneCanvas(
                         )
                     }
                     val blockRotationSave = saveScrollLineRotation(nc, page.lines, line, pageOffsetY)
+                    drawEpubListMarker(nc, line, baselineY, paint)
+                    drawEpubRuby(nc, line, pageTop + line.lineTop, paint)
                     // **D 模型 (阶段 1 重构)** 分发优先级：cells != null → drawCellsRow (table line)
                     // > atoms != null → drawAtomsRow (普通段 atom 路径) > columns 路径
                     val lineCells = line.cells
@@ -327,6 +329,7 @@ fun ChapterPaneCanvas(
                             textColorByCp = textColorByCp,
                             defaultColor = defaultColor,
                             readerBgArgb = readerBgArgb,
+                            linkShowsDecoration = { cp -> chapter.linkAt(cp)?.undecorated != true },
                         )
                         if (blockRotationSave != null) nc.restoreToCount(blockRotationSave)
                         if (paragraphColor != null) paint.color = defaultColor
@@ -358,16 +361,15 @@ fun ChapterPaneCanvas(
                             }
                             continue
                         }
-                        // 优先级：用户高亮 > 链接色 > col.colorArgb（CSS char-level） > 段落 paragraphColor > paint 默认
+                        val showLink = col.isLink && chapter.linkAt(col.chapterPosition)?.undecorated != true
                         val overrideColor = textColorByCp[col.chapterPosition]
-                            ?: (if (col.isLink) linkForegroundForReaderBg(readerBgArgb) else null)
                             ?: col.colorArgb?.let {
                                 adaptAuthoredForegroundForReaderBg(
                                     it,
                                     readerBgArgb,
                                     line.blockStyle.backgroundColor,
                                 )
-                            }
+                            } ?: if (showLink && paragraphColor == null) linkForegroundForReaderBg(readerBgArgb) else null
                         // 上下标：sup 上移 0.35×字号 / sub 下移 0.15×字号（同 PagePaneCanvas 列路径）
                         val colBaselineY = when {
                             col.baselineShift > 0 -> baselineY - paint.textSize * 0.35f
@@ -464,6 +466,7 @@ private fun drawAtomsRow(
     textColorByCp: Map<Int, Int> = emptyMap(),
     defaultColor: Int = basePaint.color,
     readerBgArgb: Int,
+    linkShowsDecoration: (Int) -> Boolean,
 ) {
     // **bugfix 2026-05-22**：用 line.columns[0].start 作初始 x，让 atoms 路径 honor
     // CSS text-align cascade 算出的居中偏移（见 PagePaneCanvas.drawByAtoms 同款修复）
@@ -483,14 +486,11 @@ private fun drawAtomsRow(
                     scale != 1f -> pageOffsetY + line.lineTop + basePaint.textSize * 0.8f
                     else -> baselineY
                 }
-                // 链接色 > CSS char-level 色（同 PagePaneCanvas）
-                val atomOverrideColor = if (atom.isLink) {
+                val atomOverrideColor = atom.colorArgb?.let {
+                    adaptAuthoredForegroundForReaderBg(it, readerBgArgb, atom.inlineBgArgb)
+                } ?: if (atom.isLink && linkShowsDecoration(atomStartCp) && line.blockStyle.textColor == null) {
                     linkForegroundForReaderBg(readerBgArgb)
-                } else {
-                    atom.colorArgb?.let {
-                        adaptAuthoredForegroundForReaderBg(it, readerBgArgb, atom.inlineBgArgb)
-                    }
-                }
+                } else null
                 basePaint.withEpubTypeface(atom.fontFamily) {
                     val rotationSave = if (atom.rotationDegrees != 0f) {
                         canvas.save().also {

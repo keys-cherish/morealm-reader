@@ -363,6 +363,9 @@ class ReaderViewModel @Inject constructor(
     val currentChapterIndex: StateFlow<Int> = chapter.currentChapterIndex
     val chapterContent: StateFlow<String> = chapter.chapterContent
     val renderedChapter: StateFlow<RenderedReaderChapter> = chapter.renderedChapter
+    val effectiveReadingDirection = readerDirection(
+        context, book, chapters, currentChapterIndex, prefs.readingDirectionOverride,
+    ).stateIn(viewModelScope, SharingStarted.Eagerly, "horizontal")
     val nextPreloadedChapter: StateFlow<PreloadedReaderChapter?> = chapter.nextPreloadedChapter
     val prevPreloadedChapter: StateFlow<PreloadedReaderChapter?> = chapter.prevPreloadedChapter
     val loading: StateFlow<Boolean> = chapter.loading

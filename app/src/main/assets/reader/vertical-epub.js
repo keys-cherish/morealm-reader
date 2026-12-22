@@ -50,7 +50,7 @@
         var walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
         var node;
         while ((node = walker.nextNode())) {
-            if (!node.nodeValue.trim() || /^(STYLE|SCRIPT)$/.test(node.parentNode.nodeName)) continue;
+            if (!node.nodeValue.trim() || node.parentElement.closest('style,script,rt,rtc,rp')) continue;
             var range = document.createRange(); range.selectNodeContents(node);
             if (!range.getClientRects().length) continue;
             starts.push(text.length); nodes.push(node); text += node.nodeValue;

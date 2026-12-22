@@ -182,7 +182,7 @@ fun ReaderScreen(
     // 还是 VerticalReaderView (竖排) 渲染。绝不传给 CanvasRenderer——
     // 横排 6 个翻页动画路径对竖排无感知，避免后期维护地狱（详见
     // VerticalReaderView 顶部注释）。
-    val readingDirectionStr by viewModel.settings.readingDirection.collectAsStateWithLifecycle()
+    val readingDirectionStr by viewModel.effectiveReadingDirection.collectAsStateWithLifecycle()
     // "vertical_rl" 或 "vertical_lr" 都走竖排独立路径；区分 RL/LR 由 VerticalReaderView
     // 内部把 readingDirectionStr 传给 ChapterProvider.layoutChapter 决定列方向。
     val isVerticalReading = readingDirectionStr == "vertical_rl" || readingDirectionStr == "vertical_lr"

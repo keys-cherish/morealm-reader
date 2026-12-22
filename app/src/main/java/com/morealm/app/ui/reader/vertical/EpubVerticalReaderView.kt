@@ -225,8 +225,18 @@ private class VerticalEpubView(context: Context, private val bookUri: Uri) : Fra
         web.setOnTouchListener { _, event ->
             if (!readerEnabled || !ready || preparing) true else {
                 if (event.actionMasked == MotionEvent.ACTION_DOWN) down = Offset(event.x, event.y)
-                gestures.onTouchEvent(event)
-                    && (event.actionMasked == MotionEvent.ACTION_UP || mode != PageAnimType.SCROLL && event.actionMasked == MotionEvent.ACTION_MOVE)
+                val consumed = gestures.onTouchEvent(event) &&
+                    (event.actionMasked == MotionEvent.ACTION_UP ||
+                        mode != PageAnimType.SCROLL && event.actionMasked == MotionEvent.ACTION_MOVE)
+                // WebView saw DOWN. Consuming its UP without CANCEL leaves a pending long press
+                // that selects text on the page we just turned to.
+                if (consumed && event.actionMasked == MotionEvent.ACTION_UP) {
+                    val cancel = MotionEvent.obtain(event)
+                    cancel.action = MotionEvent.ACTION_CANCEL
+                    web.onTouchEvent(cancel)
+                    cancel.recycle()
+                }
+                consumed
             }
         }
         web.setOnLongClickListener {
