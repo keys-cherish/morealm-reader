@@ -105,12 +105,13 @@ class AnalyzeByJSoup(doc: Any) {
                 rsRule.trim()
                 val rs = rsRule.splitRule("@")
                 val el = if (rs.size > 1) {
-                    val el = Elements()
+                    var el = Elements()
                     el.add(temp)
                     for (rl in rs) {
                         val es = Elements()
                         for (et in el) es.addAll(getElements(et, rl))
-                        el.clear(); el.addAll(es)
+                        // Elements.clear() 会删除 DOM 节点；规则筛选只替换集合，不改源文档。
+                        el = es
                     }
                     el
                 } else ElementsSingle().getElementsSingle(temp, ruleStr)
@@ -142,7 +143,7 @@ class AnalyzeByJSoup(doc: Any) {
         for (i in 0 until last) {
             val es = Elements()
             for (elt in elements) es.addAll(ElementsSingle().getElementsSingle(elt, rules[i]))
-            elements.clear(); elements = es
+            elements = es
         }
         return if (elements.isEmpty()) null else getResultLast(elements, rules[last])
     }
@@ -168,9 +169,10 @@ class AnalyzeByJSoup(doc: Any) {
                 if (text.isNotEmpty()) textS.add(text)
             }
             "html" -> {
-                elements.select("script").remove()
-                elements.select("style").remove()
-                val html = elements.outerHtml()
+                // 清理输出副本，后续字段仍需从同一个原始节点提取。
+                val cleaned = elements.clone()
+                cleaned.select("script, style").remove()
+                val html = cleaned.outerHtml()
                 if (html.isNotEmpty()) textS.add(html)
             }
             "all" -> textS.add(elements.outerHtml())
@@ -206,6 +208,8 @@ class AnalyzeByJSoup(doc: Any) {
                     }
                 }
             val len = elements.size
+            // 空匹配没有合法的范围端点；继续裁剪负索引会生成 -1，并阻断后续 || 备用规则。
+            if (len == 0) return elements
             val lastIndexes = (indexDefault.size - 1).takeIf { it != -1 } ?: (indexes.size - 1)
             val indexSet = mutableSetOf<Int>()
             if (indexes.isEmpty()) for (ix in lastIndexes downTo 0) {
@@ -230,9 +234,7 @@ class AnalyzeByJSoup(doc: Any) {
                 }
             }
             if (split == '!') {
-                val removeSet = mutableSetOf<Element>()
-                for (pcInt in indexSet) removeSet.add(elements[pcInt])
-                elements.removeAll(removeSet)
+                elements = Elements(elements.filterIndexed { index, _ -> index !in indexSet })
             } else if (split == '.') {
                 val es = Elements()
                 for (pcInt in indexSet) es.add(elements[pcInt])

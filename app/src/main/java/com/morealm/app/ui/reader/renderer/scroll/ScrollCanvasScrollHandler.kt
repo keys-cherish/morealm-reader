@@ -25,9 +25,8 @@ internal const val BUFFER_NEXT_PX = 200f
  * - 跨章不由本函数直接处理；由 [com.morealm.app.domain.render.layout.ScrollPageFactory]
  *   的 moveToNext / moveToPrev 内部通过 chapterShiftCallback 触发
  *   [ScrollCanvasReaderState.swapToNext] / [ScrollCanvasReaderState.swapToPrev]
- * - **单次调用最多跨 1 page**（用户决策 2026-05-19）：
- *   fling 单帧 delta 过大时跨 1 page 后 clamp 到边界，下一帧 fling delta 继续累积再 swap。
- *   保证视觉上"page-by-page"翻动自然，避免单帧瞬跳过多 page 的突兀感。
+ * - **单次调用按实际距离连续跨 page**（用户决策 2026-10-30，取代 05-19「最多跨 1 page」）：
+ *   章末短页上一帧 delta 常超过页高，截断会丢距离、快速滑动在章界处顿挫。
  *
  * ── pageOffset 范围 ──
  *
@@ -54,86 +53,56 @@ internal fun applyPageScrollDelta(
     factory: com.morealm.app.domain.render.layout.ScrollPageFactory,
     delta: Float,
 ): Float {
-    val curPageH = factory.curPage.height
-    if (curPageH <= 0f) {
+    if (factory.curPage.height <= 0f) {
         // 无效 page（EMPTY_PAGE / dataSource 加载中）：consume 但不动 offset
         return delta
     }
-
     val pageOffBefore = state.pageOffset
-    val pageIdxBefore = factory.pageIndex
     val chIdxBefore = state.currentChapterIndex
     state.pageOffset -= delta
 
-    when {
-        // 向下越界（pageOffset ≥ curPageH）：单次跨 1 page
-        state.pageOffset >= curPageH -> {
-            val moveOk = factory.moveToNext()
-            if (moveOk) {
-                state.pageOffset -= curPageH
-                val newPageH = factory.curPage.height
-                if (newPageH > 0f && state.pageOffset >= newPageH) {
-                    state.pageOffset = newPageH
-                }
-                if (state.currentChapterIndex != chIdxBefore) {
-                    com.morealm.app.core.log.AppLog.info(
-                        "SwapDiag",
-                        "[SHIFT-NEXT] delta=$delta pageOff=$pageOffBefore→${state.pageOffset} curPageH=$curPageH newPageH=$newPageH chIdx=$chIdxBefore→${state.currentChapterIndex}",
-                    )
-                }
+    // 向下越界：逐页前进直到 offset 落回当前页内
+    while (state.pageOffset >= factory.curPage.height) {
+        val curPageH = factory.curPage.height
+        if (!factory.moveToNext()) {
+            // next 未就绪时 soft clamp（Soft fix B，见 BUFFER_NEXT_PX）；末章 hard clamp
+            val hasNext = state.hasNextChapter()
+            state.pageOffset = if (hasNext) {
+                state.pageOffset.coerceAtMost(curPageH + BUFFER_NEXT_PX)
             } else {
-                // **Soft fix B**：next 加载未就绪时不 hard clamp 在 curPageH（某 EPUB 短章节
-                // 触发：cur totalHeight=868 < view=1848，user 滚到末瞬间 next 还在异步加载
-                // 中，hard clamp 让 user 感觉"卡死无法往下"）。改为 soft clamp 允许越界
-                // BUFFER_NEXT_PX，让 user 感知"等待加载"而非"无响应"。ScrollCanvasReaderHost
-                // 的 LaunchedEffect 监听 state.nextChapter ready 后自动 commit moveToNext
-                // 让 user 无缝过到 next chapter（拉过去时 pageOffset 自动 reduce）。
-                //
-                // 仅在 hasNextChapter=true 时启用 soft buffer（next 加载中可等）。**末章**
-                // hasNextChapter=false 必须 hard clamp 在 curPageH —— 没有 next 可等，buffer
-                // 区会让 user 永久卡在 200px 越界处。
-                val hasNext = state.hasNextChapter()
-                state.pageOffset = if (hasNext) {
-                    state.pageOffset.coerceAtMost(curPageH + BUFFER_NEXT_PX)
-                } else {
-                    curPageH
-                }
-                com.morealm.app.core.log.AppLog.info(
-                    "SwapDiag",
-                    "[SHIFT-NEXT-FAIL] delta=$delta pageOff=$pageOffBefore→${state.pageOffset} " +
-                        "(buffer ${state.pageOffset - curPageH}px) pageIdx=$pageIdxBefore curPageH=$curPageH " +
-                        "hasNext=$hasNext nextNull=${state.nextChapter == null}",
-                )
+                curPageH
             }
+            com.morealm.app.core.log.AppLog.info(
+                "SwapDiag",
+                "[SHIFT-NEXT-FAIL] delta=$delta pageOff=$pageOffBefore→${state.pageOffset} " +
+                    "pageIdx=${factory.pageIndex} curPageH=$curPageH hasNext=$hasNext nextNull=${state.nextChapter == null}",
+            )
+            break
         }
-
-        // 向上越界（pageOffset < 0）：单次跨 1 page prev
-        state.pageOffset < 0f -> {
-            val moveOk = factory.moveToPrev()
-            if (moveOk) {
-                val newPageH = factory.curPage.height
-                state.pageOffset += newPageH
-                if (state.pageOffset < 0f) {
-                    state.pageOffset = 0f
-                }
-                if (state.currentChapterIndex != chIdxBefore) {
-                    com.morealm.app.core.log.AppLog.info(
-                        "SwapDiag",
-                        "[SHIFT-PREV] delta=$delta pageOff=$pageOffBefore→${state.pageOffset} curPageH=$curPageH newPageH=$newPageH chIdx=$chIdxBefore→${state.currentChapterIndex}",
-                    )
-                }
-            } else {
-                state.pageOffset = 0f
-                com.morealm.app.core.log.AppLog.info(
-                    "SwapDiag",
-                    "[SHIFT-PREV-FAIL] delta=$delta pageOff=$pageOffBefore→0 pageIdx=$pageIdxBefore hasPrev=${state.hasPrevChapter()} prevNull=${state.prevChapter == null}",
-                )
-            }
-        }
-
-        // 章内 / page 内：pageOffset 自然在 [0, curPageH] 内变化，无 swap
-        else -> Unit
+        state.pageOffset -= curPageH
+        // 空页（高 0）无法承载 offset，继续前进；越界由下一轮判定
+        if (factory.curPage.height <= 0f) break
     }
 
+    // 向上越界：逐页后退直到 offset 非负
+    while (state.pageOffset < 0f) {
+        if (!factory.moveToPrev()) {
+            state.pageOffset = 0f
+            com.morealm.app.core.log.AppLog.info(
+                "SwapDiag",
+                "[SHIFT-PREV-FAIL] delta=$delta pageOff=$pageOffBefore→0 pageIdx=${factory.pageIndex} " +
+                    "hasPrev=${state.hasPrevChapter()} prevNull=${state.prevChapter == null}",
+            )
+            break
+        }
+        state.pageOffset += factory.curPage.height
+    }
+
+    if (state.currentChapterIndex != chIdxBefore) {
+        com.morealm.app.core.log.AppLog.info(
+            "SwapDiag",
+            "[SHIFT] delta=$delta pageOff=$pageOffBefore→${state.pageOffset} chIdx=$chIdxBefore→${state.currentChapterIndex}",
+        )
+    }
     return delta
 }

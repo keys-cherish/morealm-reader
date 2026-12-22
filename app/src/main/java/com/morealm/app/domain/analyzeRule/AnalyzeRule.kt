@@ -2,7 +2,10 @@ package com.morealm.app.domain.analyzeRule
 
 import android.os.Looper
 import com.morealm.app.core.log.AppLog
+import com.morealm.app.domain.entity.Book
+import com.morealm.app.domain.entity.BookChapter
 import com.morealm.app.domain.entity.BookSource
+import com.morealm.app.domain.entity.SearchBook
 import com.morealm.app.domain.http.BackstageWebView
 import com.script.CompiledScript
 import com.script.ScriptBindings
@@ -155,6 +158,10 @@ class AnalyzeRule(
                 // 成功：清掉熔断计数（书源换网恢复后立即恢复正常）。
                 jsFailureCache.remove(cacheKey)
                 out
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                // Cancellation is control flow. It must reach the parent coroutine instead
+                // of incrementing the source's JS failure fuse and returning a fake null.
+                throw e
             } catch (e: Exception) {
                 val rec = jsFailureCache.computeIfAbsent(cacheKey) {
                     JsFailureRecord(java.util.concurrent.atomic.AtomicInteger(0), 0L)
@@ -217,7 +224,7 @@ class AnalyzeRule(
         val wrappedJs = "var result = $resultJsLiteral;\n$jsStr"
         val targetUrl = baseUrl ?: ""
         val htmlContent = content?.toString()
-        val headers = source?.getHeaderMap(true)
+        val headers = source?.getHeaderMap(true, coroutineContext)
         val tag = source?.getKey()
         return kotlin.runCatching {
             runBlocking(coroutineContext) {
@@ -282,7 +289,7 @@ class AnalyzeRule(
                         result = replaceRegex(result.toString(), sourceRule)
                     }
                 }
-            } else if (result is Map<*, *>) {
+            } else if (result is Map<*, *> && isPlainMapKeyRule(ruleList)) {
                 // 参照实现对齐: GSON 解析 JSON 后 LinkedTreeMap 直接键访问。MoRealm
                 // 用 kotlinx.serialization，但这里兜底任意 Map（覆盖 LinkedTreeMap /
                 // HashMap / kotlinx Json $unwrap）。
@@ -374,7 +381,7 @@ class AnalyzeRule(
                 }?.let {
                     replaceRegex(it, sourceRule)
                 }
-            } else if (result is Map<*, *>) {
+            } else if (result is Map<*, *> && isPlainMapKeyRule(ruleList)) {
                 // 参照实现对齐: GSON 解析 JSON 后 LinkedTreeMap 直接键访问。MoRealm
                 // 用 kotlinx.serialization，但这里兜底任意 Map（覆盖 LinkedTreeMap /
                 // HashMap / kotlinx Json $unwrap）。
@@ -525,6 +532,17 @@ class AnalyzeRule(
         for ((key, value) in map) put(key, getString(value))
     }
 
+    /**
+     * Map 内容的直接键访问只适用于裸键名规则（`name`、`book_id`）。`$.name`、`{{...}}` 模板等
+     * 拿去当键永远取空 —— JS 解出的列表项是 LinkedHashMap，书名 / 书籍链接全空、书目被丢
+     * 或链接退回搜索页（#18）。
+     */
+    private fun isPlainMapKeyRule(ruleList: List<SourceRule>): Boolean {
+        val rule = ruleList.singleOrNull() ?: return false
+        if (rule.mode != Mode.Default && rule.mode != Mode.Json) return false
+        return PLAIN_KEY.matches(rule.rule.trim())
+    }
+
     private fun isJsonPathRule(rule: String): Boolean {
         val trimmed = cleanJsonPathRule(rule)
         return trimmed.startsWith("$.") || trimmed.startsWith("$[")
@@ -540,13 +558,40 @@ class AnalyzeRule(
     }
 
     fun put(key: String, value: String): String {
-        ruleData?.putVariable(key, value)
+        chapter?.putVariable(key, value)
+            ?: ruleData?.putVariable(key, value)
+            ?: source?.put(key, value)
         return value
     }
 
     fun get(key: String): String {
-        return ruleData?.getVariable(key)?.takeIf { it.isNotEmpty() } ?: ""
+        when (key) {
+            "bookName" -> when (val data = ruleData) {
+                is Book -> return data.title
+                is SearchBook -> return data.name
+            }
+            "title" -> chapter?.let { return it.title }
+        }
+        return chapter?.getVariable(key)?.takeIf { it.isNotEmpty() }
+            ?: ruleData?.getVariable(key)?.takeIf { it.isNotEmpty() }
+            ?: source?.get(key)?.takeIf { it.isNotEmpty() }
+            ?: ""
     }
+
+    private fun bindChapterBookUrl() {
+        val currentChapter = chapter ?: return
+        val bookUrl = when (val data = ruleData) {
+            is Book -> data.bookUrl
+            is SearchBook -> data.bookUrl
+            else -> null
+        }
+        currentChapter.bindRuleBookUrl(bookUrl)
+    }
+
+    /** Context used by the JS HTTP bridge when a rule calls `java.ajax/connect`. */
+    internal fun currentChapter(): BookChapter? = chapter
+
+    internal fun currentNextChapterUrl(): String? = nextChapterUrl
 
     // ── 正则替换 ──
 
@@ -678,6 +723,8 @@ class AnalyzeRule(
             urlStr,
             source = source,
             ruleData = ruleData,
+            chapter = chapter,
+            nextChapterUrl = nextChapterUrl,
             coroutineContext = coroutineContext
         )
         return kotlin.runCatching {
@@ -692,6 +739,8 @@ class AnalyzeRule(
     // ── URL 工具 ──
 
     companion object {
+        /** Map 直接键访问允许的裸键名形态（见 [isPlainMapKeyRule]）。 */
+        private val PLAIN_KEY = Regex("[A-Za-z_\\u4e00-\\u9fa5][\\w\\u4e00-\\u9fa5-]*")
         private val putPattern = Pattern.compile("@put:(\\{[^}]+?\\})", Pattern.CASE_INSENSITIVE)
         private val evalPattern = Pattern.compile("@get:\\{[^}]+?\\}|\\{\\{[\\w\\W]*?\\}\\}", Pattern.CASE_INSENSITIVE)
         private val regexPattern = Pattern.compile("\\$\\d{1,2}")
@@ -776,11 +825,15 @@ class AnalyzeRule(
         }
 
         fun AnalyzeRule.setRuleData(ruleData: RuleDataInterface?): AnalyzeRule {
-            this.ruleData = ruleData; return this
+            this.ruleData = ruleData
+            bindChapterBookUrl()
+            return this
         }
 
         fun AnalyzeRule.setChapter(chapter: com.morealm.app.domain.entity.BookChapter?): AnalyzeRule {
-            this.chapter = chapter; return this
+            this.chapter = chapter
+            bindChapterBookUrl()
+            return this
         }
 
         fun AnalyzeRule.setNextChapterUrl(nextChapterUrl: String?): AnalyzeRule {

@@ -112,6 +112,8 @@ import com.morealm.app.domain.entity.*
         // anchorSnippet（正文快照自校验，替代版本号记账）；bookmarks / highlights 加
         // chapterId（章序漂移重映射 + 锚点 v2 标记）。纯加列带默认值，老数据行为不变。
         AutoMigration(from = 39, to = 40),
+        // 分组文件夹归属和分组内成员目录；旧记录 NULL 保持原平铺行为。
+        AutoMigration(from = 40, to = 41),
     ],
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -144,6 +146,6 @@ abstract class AppDatabase : RoomDatabase() {
          * 注解直接引用，外部模块（[com.morealm.app.di.APP_DB_SCHEMA_VERSION]）也
          * 通过 const val 编译期同步。
          */
-        const val SCHEMA_VERSION = 40
+        const val SCHEMA_VERSION = 41
     }
 }

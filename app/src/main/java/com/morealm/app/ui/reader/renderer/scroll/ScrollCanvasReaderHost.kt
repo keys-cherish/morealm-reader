@@ -8,15 +8,10 @@ import com.morealm.app.domain.render.PaintLayoutMeasurer
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.asPaddingValues
-import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.statusBars
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -60,6 +55,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.sample
@@ -235,6 +231,8 @@ fun ScrollCanvasReaderHost(
      * Host 监听此值变化触发 imperative scroll；不变则正常滚动状态不被打扰。
      */
     restoreToken: Long = 0L,
+    /** 与恢复 token 同源的目标章号，不使用可能晚一帧到达的可见章号。 */
+    restoreChapterIndex: Int = currentChapterIndex,
     /**
      * 跳转完成回调（caller 用来清 jumpToken / 标记 navigateDirection 已消费等状态）。
      */
@@ -344,23 +342,14 @@ fun ScrollCanvasReaderHost(
     val density = androidx.compose.ui.platform.LocalDensity.current
     // 长按命中图片的震动确认（对齐参照阅读器的选中手感）
     val haptic = androidx.compose.ui.platform.LocalHapticFeedback.current
-    val infoBarHeightPx = with(density) { 64.dp.toPx() }.toInt()
-    val statusBarPx = with(density) {
-        WindowInsets.statusBars.asPaddingValues().calculateTopPadding().toPx()
-    }.toInt()
-    val navBarPx = with(density) {
-        WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding().toPx()
-    }.toInt()
-    val cutoutTopPx = with(density) {
-        WindowInsets.displayCutout.asPaddingValues().calculateTopPadding().toPx()
-    }.toInt()
-    val cutoutBottomPx = with(density) {
-        WindowInsets.displayCutout.asPaddingValues().calculateBottomPadding().toPx()
-    }.toInt()
-    val topInsetPx = maxOf(statusBarPx, cutoutTopPx)
-    val bottomInsetPx = maxOf(navBarPx, cutoutBottomPx)
-    val effectivePadTop = if (infoBar != null) paddingTop + topInsetPx + infoBarHeightPx else paddingTop + topInsetPx
-    val effectivePadBottom = if (infoBar != null) paddingBottom + bottomInsetPx + infoBarHeightPx else paddingBottom + bottomInsetPx
+    val infoBarHeightPx = with(density) { INFO_BAR_HEIGHT.toPx() }.toInt()
+    val (topInsetPx, bottomInsetPx) = readerSafeInsets(infoBar)
+    val fadeSoftPx = with(density) { 20.dp.toPx() }
+    val protectedTop = if (infoBar != null) topInsetPx + infoBarHeightPx else topInsetPx
+    val protectedBottom = if (infoBar != null) bottomInsetPx + infoBarHeightPx else bottomInsetPx
+    // 静止在章首/章尾时让内容处于渐隐区之外，滚动经过边缘时才淡出。
+    val effectivePadTop = protectedTop + maxOf(paddingTop, kotlin.math.ceil(fadeSoftPx).toInt())
+    val effectivePadBottom = protectedBottom + maxOf(paddingBottom, kotlin.math.ceil(fadeSoftPx).toInt())
 
     val engine = remember(
         viewWidth, viewHeight, paddingLeft, paddingRight, effectivePadTop, effectivePadBottom,
@@ -426,16 +415,18 @@ fun ScrollCanvasReaderHost(
         chapterCount = chapterCount,
         contentVersion = contentVersion,
         restoreToken = restoreToken,
+        restoreChapterIndex = restoreChapterIndex,
         onChapterIndexChange = onChapterIndexChange,
         loadChapterContent = loadChapterContent,
         engine = engine,
         layoutInputsSettled = viewportMeasured,
+        readingLineY = viewHeight.coerceAtLeast(0) / 3f,
     )
     val state = core.state
     val pageFactory = core.pageFactory
 
     // ── 跳书签 / 续读 / 搜索定位 / Slider 拖动 in-place seek ──
-    // 两阶段契约：caller 保证 restoreToken != 0L 时 currentChapter 已是目标章。
+    // 两阶段契约：等待恢复请求指定的章节排版就绪，再恢复该章内位置。
     // Host 监听 restoreToken + state.currentChapter 双 key：token 变 + cur layout ready 即滚。
     //
     // 分支优先级：
@@ -443,23 +434,17 @@ fun ScrollCanvasReaderHost(
     //   2. initialChapterPosition == 0 && initialProgress > 0 → 按章内 progress (0-100)
     //      算 pixelOffset = scrollableRange * progress / 100（拖动 Slider in-place seek
     //      或 loadChapter restoreProgress）
-    //   3. 都是 0 → V2 swap 路径（applyScrollDelta 已正确设 pixelOffset，无需干预）
-    //
-    // **关键守门（修跳章 bug）**：仅当 cp > 0 或 progress > 0 时才动 pixelOffset。
-    // V2 内部 applyScrollDelta swap → onChapterShift → viewModel.loadChapter(newIdx, pos=0)
-    // 会触发新 restoreToken。如果 JUMP 在 cp=0 && progress=0 也跑，pixelOffset 被强拉到 0
-    // → 用户视野从 swap 后的位置（章末 / 章首附近）跳到章顶 → 继续 fling 再 swap →
-    // 反复跳章。cp=0 && progress=0 时 V2 swap 已正确设置 pixelOffset，无需 JUMP 干预。
+    //   3. 都是 0 → 显式定位章首，同章 Slider 回到 0% 也必须执行。
+    // 普通跨章滚动只同步可见章，不产生新 token，因此不会被反向拉回章首。
     // restoreToken 消费幂等：同一 token 只 JUMP 一次。
     // state.currentChapter 在 key 里意味着 layout ready 后 effect 重启；但如果同一 token
     // 已 JUMP 过（上一轮 effect），不该再 JUMP。不变量：一个 restoreToken 对应一次性跳转事件。
     var lastConsumedRestoreToken by remember { androidx.compose.runtime.mutableLongStateOf(0L) }
-    LaunchedEffect(restoreToken, state.currentChapter) {
+    LaunchedEffect(restoreToken, restoreChapterIndex, state.currentChapter) {
         if (restoreToken == 0L) return@LaunchedEffect
         if (restoreToken == lastConsumedRestoreToken) return@LaunchedEffect
-        if (initialChapterPosition <= 0 && initialProgress <= 0 && initialAnchorSnippet.isEmpty()) return@LaunchedEffect
         val layout = state.currentChapter ?: return@LaunchedEffect
-        if (layout.chapterIndex != state.currentChapterIndex) return@LaunchedEffect
+        if (layout.chapterIndex != state.currentChapterIndex || layout.chapterIndex != restoreChapterIndex) return@LaunchedEffect
 
         val viewportH = viewHeight.coerceAtLeast(1)
         // Phase 6 page-level：定位到 (targetPageIdx, pageOffsetInPage)，调 factory.moveToPage
@@ -491,7 +476,9 @@ fun ScrollCanvasReaderHost(
             resolveByAnchor = anchorToY,
             // 章内 progress 百分比 —— 按 totalHeight 反算 chapter-relative Y，
             // 与滚动模式的进度上报算法对偶
-            resolveByProgress = { p -> (scrollableRange * p / 100f).coerceIn(0f, scrollableRange) },
+            resolveByProgress = { p ->
+                (layout.totalHeight * p / 100f - viewportH / 3f).coerceIn(0f, scrollableRange)
+            },
             chapterStart = { 0f },
         )
         val targetChapterY: Float = resolvedRestore.target
@@ -552,23 +539,26 @@ fun ScrollCanvasReaderHost(
     // 藏成隐式假设）。
     LaunchedEffect(state, pageFactory, viewHeight) {
         snapshotFlow {
-            val layout = state.currentChapter
-            val pageIndex = pageFactory.pageIndex
-            val pageOffset = state.pageOffset
+            val current = state.currentChapter
             val liveChapterIndex = state.currentChapterIndex
-            if (layout == null) {
+            val position = pageFactory.readingLine(state.pageOffset, viewHeight.coerceAtLeast(0) / 3f)
+            if (current == null || position == null) {
                 null
+            } else if (current.chapterIndex != liveChapterIndex) {
+                // 换章过渡帧：layout 尚未跟上真值章，交给下方 collect 丢弃
+                ScrollAnchorFrame(current.chapterIndex, liveChapterIndex, null)
             } else {
-                // (layout 归属章, 当前真值章, 视觉锚点处的 cp, 锚点处正文快照)
+                // 阅读线所在章（可能已是下一章）及其 cp、正文快照
+                val layout = position.layout
                 val cp = visibleChapterPosition(
                     layout = layout,
-                    pageIndex = pageIndex,
-                    pageOffset = pageOffset,
-                    viewportAnchorY = viewHeight.coerceAtLeast(0) / 3f,
+                    pageIndex = 0,
+                    pageOffset = 0f,
+                    viewportAnchorY = position.chapterY,
                 )
                 ScrollAnchorFrame(
                     layoutChapter = layout.chapterIndex,
-                    liveChapter = liveChapterIndex,
+                    liveChapter = layout.chapterIndex,
                     chapterPosition = cp,
                     anchorSnippet = cp?.let {
                         layout.extractText(it until it + ANCHOR_SNIPPET_CP_SPAN)
@@ -608,91 +598,34 @@ fun ScrollCanvasReaderHost(
     }
     var highlightActionAnchor by remember { mutableStateOf(Offset.Zero) }
 
-    // ── page-level 高亮 spec 投影（Phase 4 新增）──
-    // 重构前：按 prev/cur/next 整章投影 → ChapterPaneCanvas 内部 viewport 剔除
-    // 重构后：按 curPage/nextPage/nextPlusPage 单 page 投影 → PagePaneCanvas 直接消费
-    // factory 的 4 个 page getter 变化时重投影；rawHighlight 变化时也重投影。
-    val curPageHighlightSpecs by androidx.compose.runtime.derivedStateOf {
-        val page = pageFactory.curPage
-        if (page.chapterIndex < 0) return@derivedStateOf emptyList()
-        val chFiltered = chapterHighlightsRaw.filter { it.chapterIndex == page.chapterIndex }
-        com.morealm.app.domain.render.layout.ScrollHighlightProjector.projectForPage(
-            page, state.currentChapter?.viewWidth ?: 1080, chFiltered,
-        )
-    }
-    val nextPageHighlightSpecs by androidx.compose.runtime.derivedStateOf {
-        val page = pageFactory.nextPage
-        if (page.chapterIndex < 0) return@derivedStateOf emptyList()
-        val chFiltered = chapterHighlightsRaw.filter { it.chapterIndex == page.chapterIndex }
-        val viewW = if (page.chapterIndex == state.currentChapter?.chapterIndex) {
-            state.currentChapter?.viewWidth
-        } else state.nextChapter?.viewWidth
-        com.morealm.app.domain.render.layout.ScrollHighlightProjector.projectForPage(
-            page, viewW ?: 1080, chFiltered,
-        )
-    }
-    val nextPlusPageHighlightSpecs by androidx.compose.runtime.derivedStateOf {
-        val page = pageFactory.nextPlusPage
-        if (page.chapterIndex < 0) return@derivedStateOf emptyList()
-        val chFiltered = chapterHighlightsRaw.filter { it.chapterIndex == page.chapterIndex }
-        val viewW = if (page.chapterIndex == state.currentChapter?.chapterIndex) {
-            state.currentChapter?.viewWidth
-        } else state.nextChapter?.viewWidth
-        com.morealm.app.domain.render.layout.ScrollHighlightProjector.projectForPage(
-            page, viewW ?: 1080, chFiltered,
-        )
-    }
-
-    // ── page-level 书签 cp 过滤 ──
-    // 按 page chapterIndex + page cp 范围双重过滤
-    val curPageBookmarkCps by androidx.compose.runtime.derivedStateOf {
-        val page = pageFactory.curPage
-        if (page.chapterIndex < 0 || page.lines.isEmpty()) return@derivedStateOf emptyList<Int>()
-        val firstCp = page.lines.first().firstChapterPos
-        val lastCp = page.lines.last().lastChapterPos
-        bookmarks.filter { it.chapterIndex == page.chapterIndex && it.chapterPos in firstCp..lastCp }
-            .map { it.chapterPos }
-    }
-    val nextPageBookmarkCps by androidx.compose.runtime.derivedStateOf {
-        val page = pageFactory.nextPage
-        if (page.chapterIndex < 0 || page.lines.isEmpty()) return@derivedStateOf emptyList<Int>()
-        val firstCp = page.lines.first().firstChapterPos
-        val lastCp = page.lines.last().lastChapterPos
-        bookmarks.filter { it.chapterIndex == page.chapterIndex && it.chapterPos in firstCp..lastCp }
-            .map { it.chapterPos }
-    }
-    val nextPlusPageBookmarkCps by androidx.compose.runtime.derivedStateOf {
-        val page = pageFactory.nextPlusPage
-        if (page.chapterIndex < 0 || page.lines.isEmpty()) return@derivedStateOf emptyList<Int>()
-        val firstCp = page.lines.first().firstChapterPos
-        val lastCp = page.lines.last().lastChapterPos
-        bookmarks.filter { it.chapterIndex == page.chapterIndex && it.chapterPos in firstCp..lastCp }
-            .map { it.chapterPos }
+    // ── page-level 高亮 / 书签：按可见 page 逐个投影（pane 数量随视口动态变化）──
+    val highlightSpecsFor: (com.morealm.epub.render.ScrollPage) -> List<com.morealm.app.domain.render.layout.ScrollHighlightDrawSpec> =
+        { page ->
+            if (page.chapterIndex < 0) emptyList()
+            else {
+                val viewW = if (page.chapterIndex == state.currentChapter?.chapterIndex) {
+                    state.currentChapter?.viewWidth
+                } else state.nextChapter?.viewWidth
+                com.morealm.app.domain.render.layout.ScrollHighlightProjector.projectForPage(
+                    page, viewW ?: 1080, chapterHighlightsRaw.filter { it.chapterIndex == page.chapterIndex },
+                )
+            }
+        }
+    val bookmarkCpsFor: (com.morealm.epub.render.ScrollPage) -> List<Int> = { page ->
+        if (page.chapterIndex < 0 || page.lines.isEmpty()) emptyList()
+        else {
+            val firstCp = page.lines.first().firstChapterPos
+            val lastCp = page.lines.last().lastChapterPos
+            bookmarks.filter { it.chapterIndex == page.chapterIndex && it.chapterPos in firstCp..lastCp }
+                .map { it.chapterPos }
+        }
     }
 
     // ── 电池 / 时间维护（与 CanvasRenderer line 380-389 同款）──
     val context = LocalContext.current
 
     // ── 用户主题背景图加载 ──
-    // BgImageManager LRU 缓存（最多 3 张：day/night/blur），同 uri 同尺寸命中。
-    // EPUB section 背景由 page painter 按区域绘制，不能在这里拉伸成整屏背景。
-    val effectiveBgUri = bgImageUri
-    val bgEntry = remember(effectiveBgUri, viewWidth, viewHeight) {
-        if (effectiveBgUri.isNotEmpty() && viewWidth > 0 && viewHeight > 0) {
-            val t0 = System.currentTimeMillis()
-            val entry = com.morealm.app.domain.render.BgImageManager.getBgBitmap(
-                context, effectiveBgUri, viewWidth, viewHeight,
-            )
-            val dt = System.currentTimeMillis() - t0
-            com.morealm.app.core.log.AppLog.info(
-                "ScrollHost/Bg",
-                "load bg src='${effectiveBgUri.take(80)}' viewW=$viewWidth viewH=$viewHeight " +
-                    "cost=${dt}ms result=${if (entry?.bitmap != null) "OK (${entry.bitmap.width}x${entry.bitmap.height})" else "NULL"}",
-            )
-            entry
-        } else null
-    }
-    val bgBitmap = bgEntry?.bitmap
+    val bgBitmap = com.morealm.app.ui.reader.rememberReaderBackground(bgImageUri, viewWidth, viewHeight)?.bitmap
 
     // **Soft fix B**：SCROLL 短章节 next 加载追不上 user 滚动时的 auto-snap.
     // 当 user 在 SHIFT-NEXT-FAIL 时 pageOffset 越过 curPageH（buffer 区），nextChapter
@@ -808,39 +741,19 @@ fun ScrollCanvasReaderHost(
     //   全章 chapter-relative Y = sum(pages[0..pageIdx-1].height) + state.pageOffset
     //   全章可滚动范围 = totalHeight - viewportH
     //   progress = curChapterY / scrollableRange * 100
-    LaunchedEffect(state.currentChapter, viewHeight) {
-        val layout = state.currentChapter ?: return@LaunchedEffect
-        if (layout.totalHeight <= 0f) return@LaunchedEffect
-        snapshotFlow { pageFactory.pageIndex to state.pageOffset }
+    LaunchedEffect(state, viewHeight) {
+        snapshotFlow { pageFactory.readingLine(state.pageOffset, viewHeight.coerceAtLeast(0) / 3f) }
             .sample(150L)
-            .map { (pageIdx, pgOffset) ->
-                var y = 0f
-                for (i in 0 until pageIdx.coerceAtMost(layout.pages.lastIndex)) {
-                    y += layout.pages[i].height
-                }
-                y += pgOffset
-                val scrollableRange = (layout.totalHeight - viewHeight).coerceAtLeast(1f)
-                val progress = (y / scrollableRange * 100f).toInt().coerceIn(0, 100)
-                layout.chapterIndex to progress
-            }
+            .map { position -> position?.let { it.layout.chapterIndex to it.percent.toInt() } }
+            .filterNotNull()
             .distinctUntilChanged()
             .collect { (chIdx, prog) -> onChapterProgressLive(chIdx, prog) }
     }
-    LaunchedEffect(state.currentChapter, viewHeight) {
-        val layout = state.currentChapter ?: return@LaunchedEffect
-        if (layout.totalHeight <= 0f) return@LaunchedEffect
-        snapshotFlow { pageFactory.pageIndex to state.pageOffset }
+    LaunchedEffect(state, viewHeight) {
+        snapshotFlow { pageFactory.readingLine(state.pageOffset, viewHeight.coerceAtLeast(0) / 3f) }
             .debounce(800L)
-            .map { (pageIdx, pgOffset) ->
-                var y = 0f
-                for (i in 0 until pageIdx.coerceAtMost(layout.pages.lastIndex)) {
-                    y += layout.pages[i].height
-                }
-                y += pgOffset
-                val scrollableRange = (layout.totalHeight - viewHeight).coerceAtLeast(1f)
-                val progress = (y / scrollableRange * 100f).toInt().coerceIn(0, 100)
-                layout.chapterIndex to progress
-            }
+            .map { position -> position?.let { it.layout.chapterIndex to it.percent.toInt() } }
+            .filterNotNull()
             .distinctUntilChanged()
             .collect { (chIdx, prog) -> onChapterProgressPersist(chIdx, prog) }
     }
@@ -897,12 +810,12 @@ fun ScrollCanvasReaderHost(
                 searchHighlightArgb = searchHighlightArgb,
                 selectionChapterIndex = if (selection.isActive) selection.chapterIndex else -1,
                 selectionCpRange = if (selection.isActive) selection.cpRange else IntRange.EMPTY,
-                curPageHighlightSpecs = curPageHighlightSpecs,
-                nextPageHighlightSpecs = nextPageHighlightSpecs,
-                nextPlusPageHighlightSpecs = nextPlusPageHighlightSpecs,
-                curPageBookmarkCps = curPageBookmarkCps,
-                nextPageBookmarkCps = nextPageBookmarkCps,
-                nextPlusPageBookmarkCps = nextPlusPageBookmarkCps,
+                highlightSpecsFor = highlightSpecsFor,
+                bookmarkCpsFor = bookmarkCpsFor,
+                placeholderArgb = (resolvedTextColor and 0x00FFFFFF) or 0x73000000,
+                topFadePx = if (infoBar != null) (topInsetPx + infoBarHeightPx).toFloat() else 0f,
+                bottomFadePx = if (infoBar != null) (bottomInsetPx + infoBarHeightPx).toFloat() else 0f,
+                fadeSoftPx = fadeSoftPx,
                 readerBgArgb = bgColorArgb,
                 onChapterShift = { _ ->
                     // Phase 5：通知 VM 的路径已迁移到上方 snapshotFlow + debounce 自动节流。
@@ -1125,7 +1038,13 @@ fun ScrollCanvasReaderHost(
 
         // ── InfoBar 顶 / 底两条（与 CanvasRenderer line 2078-2147 同款 ReaderInfoBar 调用）──
         if (infoBar != null && currentLayout != null) {
-            val chapterTitle = currentLayout.title
+            // 页眉与进度跟随阅读线所在章（窗口中心可能还停在上一章）
+            val readingPosition by remember(viewHeight) {
+                derivedStateOf {
+                    pageFactory.readingLine(state.pageOffset, viewHeight.coerceAtLeast(0) / 3f)
+                }
+            }
+            val chapterTitle = readingPosition?.layout?.title ?: currentLayout.title
 
             // V2 没"页"概念（像素滚动），slot 映射规则：
             //   - "page"            → "chapter_progress"（章 i/n，最接近"页 i/n"语义）
@@ -1137,30 +1056,15 @@ fun ScrollCanvasReaderHost(
                 "page" -> "chapter_progress"
                 else -> s
             }
-            // Phase 6 page-level：从 pageFactory.pageIndex + state.pageOffset 累加 chapter-relative Y
-            // 算 scrollPercent。与 onChapterProgressLive 算法一致，保留 Float 精度不 toInt。
-            val scrollPercent by remember(currentLayout, viewHeight) {
-                derivedStateOf {
-                    val totalH = currentLayout.totalHeight
-                    val scrollableRange = (totalH - viewHeight).coerceAtLeast(1f)
-                    var y = 0f
-                    val pageIdx = pageFactory.pageIndex.coerceAtMost(currentLayout.pages.lastIndex)
-                    for (i in 0 until pageIdx) y += currentLayout.pages[i].height
-                    y += state.pageOffset
-                    (y / scrollableRange * 100f).coerceIn(0f, 100f)
-                }
-            }
+            // 与 onChapterProgressLive 同算法，保留 Float 精度不 toInt。
+            val scrollPercent = readingPosition?.percent ?: 0f
 
             // 修复用户反馈"顶部被挡"：V2 InfoBar 之前直接贴 Box 顶 / 底，没考虑 status bar /
             // navigation bar / display cutout（刘海屏 / 居中挖孔）。与 V1 CanvasRenderer 同源：
             // 给 top InfoBar 加 statusBars + displayCutout 顶部 padding，bottom InfoBar 加
             // navigationBars + displayCutout 底部 padding。
-            val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
-            val cutoutTop = WindowInsets.displayCutout.asPaddingValues().calculateTopPadding()
-            val cutoutBottom = WindowInsets.displayCutout.asPaddingValues().calculateBottomPadding()
-            val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-            val topInsetDp = if (statusBarTop.value >= cutoutTop.value) statusBarTop else cutoutTop
-            val bottomInsetDp = if (navBarBottom.value >= cutoutBottom.value) navBarBottom else cutoutBottom
+            val topInsetDp = with(density) { topInsetPx.toDp() }
+            val bottomInsetDp = with(density) { bottomInsetPx.toDp() }
 
             ReaderInfoBar(
                 slotLeft = gateInfoSlot(mapSlot(infoBar.headerLeft), infoBar.showChapterName, infoBar.showTimeBattery),
@@ -1170,7 +1074,7 @@ fun ScrollCanvasReaderHost(
                 pageIndex = 0,
                 pageCount = 0,
                 currentPage = null,
-                chapterIndex = state.currentChapterIndex,
+                chapterIndex = core.visibleChapterIndex.value,
                 chaptersSize = infoBar.chaptersSize,
                 batteryLevel = batteryStatus.level,
                 batteryCharging = batteryStatus.charging,
@@ -1183,20 +1087,16 @@ fun ScrollCanvasReaderHost(
                     // 渐变背景必须覆盖 status bar 区（用户反馈：之前 padding(top=topInsetDp)
                     // 把整条 bar 推到 status bar 下方，导致 status bar 后透出章首块文字）。
                     // 现在 height 包含 status bar 高度，背景画整个区域。
-                    .height(64.dp + topInsetDp)
+                    .height(INFO_BAR_HEIGHT + topInsetDp)
                     .then(
                         if (infoBar.hasBgImage) Modifier
                         else Modifier.background(
-                            Brush.verticalGradient(
-                                0f to infoBar.backgroundColor,
-                                0.72f to infoBar.backgroundColor,
-                                1f to infoBar.backgroundColor.copy(alpha = 0f),
-                            )
+                            Brush.verticalGradient(*infoBarScrim(infoBar.backgroundColor, fromTop = true))
                         )
                     )
                     // 内部 padding：把 ReaderInfoBar 实际文字推到 status bar 下方
                     .padding(top = topInsetDp, start = infoBar.paddingHorizontal.dp,
-                        end = infoBar.paddingHorizontal.dp, bottom = 8.dp),
+                        end = infoBar.paddingHorizontal.dp, bottom = 4.dp),
             )
             ReaderInfoBar(
                 slotLeft = gateInfoSlot(mapSlot(infoBar.footerLeft), infoBar.showChapterName, infoBar.showTimeBattery),
@@ -1206,7 +1106,7 @@ fun ScrollCanvasReaderHost(
                 pageIndex = 0,
                 pageCount = 0,
                 currentPage = null,
-                chapterIndex = state.currentChapterIndex,
+                chapterIndex = core.visibleChapterIndex.value,
                 chaptersSize = infoBar.chaptersSize,
                 batteryLevel = batteryStatus.level,
                 batteryCharging = batteryStatus.charging,
@@ -1216,19 +1116,15 @@ fun ScrollCanvasReaderHost(
                 modifier = Modifier
                     .align(Alignment.BottomStart)
                     .fillMaxWidth()
-                    .height(64.dp + bottomInsetDp)
+                    .height(INFO_BAR_HEIGHT + bottomInsetDp)
                     .then(
                         if (infoBar.hasBgImage) Modifier
                         else Modifier.background(
-                            Brush.verticalGradient(
-                                0f to infoBar.backgroundColor.copy(alpha = 0f),
-                                0.28f to infoBar.backgroundColor,
-                                1f to infoBar.backgroundColor,
-                            )
+                            Brush.verticalGradient(*infoBarScrim(infoBar.backgroundColor, fromTop = false))
                         )
                     )
                     .padding(bottom = bottomInsetDp, start = infoBar.paddingHorizontal.dp,
-                        end = infoBar.paddingHorizontal.dp, top = 8.dp),
+                        end = infoBar.paddingHorizontal.dp, top = 4.dp),
             )
         }
     }
@@ -1245,3 +1141,23 @@ private data class ScrollAnchorFrame(
     /** 锚点处正文快照（cp 为 null 时空串）。 */
     val anchorSnippet: String = "",
 )
+
+/** 页眉 / 页脚条高度（不含系统栏 inset）：一行 12sp 状态文字 + 上下留白。 */
+private val INFO_BAR_HEIGHT = 40.dp
+
+/**
+ * 页眉 / 页脚底衬：从屏幕边缘向正文平滑淡出。实色段会在书内背景图上切出一条硬边
+ * （夜间尤甚），所以最深处也不全不透明，且整段连续衰减、无平台。
+ */
+internal fun infoBarScrim(
+    color: androidx.compose.ui.graphics.Color,
+    fromTop: Boolean,
+): Array<Pair<Float, androidx.compose.ui.graphics.Color>> {
+    val stops = arrayOf(
+        0f to color.copy(alpha = 0.85f),
+        0.35f to color.copy(alpha = 0.7f),
+        0.7f to color.copy(alpha = 0.3f),
+        1f to color.copy(alpha = 0f),
+    )
+    return if (fromTop) stops else stops.reversedArray().map { (f, c) -> (1f - f) to c }.toTypedArray()
+}

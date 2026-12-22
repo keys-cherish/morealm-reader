@@ -7,8 +7,17 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Text
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.morealm.epub.render.ScrollPage
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -34,7 +43,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 /**
- * 滚动 Canvas 阅读器 UI 入口 —— **page-level 3-pane**（Phase 4 重构）。
+ * 滚动 Canvas 阅读器 UI 入口 —— **page-level 动态 pane**：从 curPage 起铺满视口，短页连续时不露空。
  *
  * ── 与重构前 chapter-level 版本的核心差异 ──
  *
@@ -52,7 +61,7 @@ import kotlinx.coroutines.launch
  * detectVerticalDragGestures + AnimationState.animateDecay + rememberSplineBasedDecay。
  * 调用 [applyPageScrollDelta] 替代旧 [applyScrollDelta]：
  * - delta 改写 state.pageOffset 而非 state.pixelOffset
- * - 单次跨 1 page + clamp，避免 fling 单帧瞬跳多 page
+ * - 单帧按实际距离连续跨 page（不丢距离）
  * - 跨章在 factory.moveToNext/Prev 内通过 chapterShiftCallback 触发 state.swapToNext/Prev
  *   → drag 期 "allowSwap 守门 / dragSwapsConsumed / DIAG 探针" 全部不需要
  *
@@ -81,14 +90,17 @@ fun ScrollCanvasRenderer(
     selectionChapterIndex: Int = -1,
     selectionCpRange: IntRange = IntRange.EMPTY,
     selectionArgb: Int = 0x4D5B6CFE.toInt(),
-    /** 3 个 page 各自已投影的高亮 spec（Host 内按 page 投影）。 */
-    curPageHighlightSpecs: List<ScrollHighlightDrawSpec> = emptyList(),
-    nextPageHighlightSpecs: List<ScrollHighlightDrawSpec> = emptyList(),
-    nextPlusPageHighlightSpecs: List<ScrollHighlightDrawSpec> = emptyList(),
-    /** 3 个 page 各自的书签 cp 列表（Host 内按 page 过滤）。 */
-    curPageBookmarkCps: List<Int> = emptyList(),
-    nextPageBookmarkCps: List<Int> = emptyList(),
-    nextPlusPageBookmarkCps: List<Int> = emptyList(),
+    /** 每个可见 page 的高亮 spec（Host 按 page 投影）。 */
+    highlightSpecsFor: (ScrollPage) -> List<ScrollHighlightDrawSpec> = { emptyList() },
+    /** 每个可见 page 内的书签 cp。 */
+    bookmarkCpsFor: (ScrollPage) -> List<Int> = { emptyList() },
+    /** 下一章仍在加载时，内容不足一屏处显示的占位文字颜色。 */
+    placeholderArgb: Int = 0x80808080.toInt(),
+    /** 顶 / 底完全擦除高度（px）：页眉 / 页脚所占区域，正文滑入即隐去；<=0 无擦除。 */
+    topFadePx: Float = 0f,
+    bottomFadePx: Float = 0f,
+    /** 擦除区内缘的柔和过渡长度（px）；无擦除区时作为整段羽化高度。 */
+    fadeSoftPx: Float = 0f,
     /** 阅读器纯色背景 argb；透传给 PagePaneCanvas 做夜间装饰底色自适应。 */
     readerBgArgb: Int = 0xFFFFFFFF.toInt(),
     modifier: Modifier = Modifier,
@@ -113,6 +125,12 @@ fun ScrollCanvasRenderer(
     val onLongPressUpdated by rememberUpdatedState(onLongPress)
 
     var viewportHeightPx by remember { mutableIntStateOf(0) }
+    // 铺满视口需要的页数：只在数量变化时重组，滚动本身仍只触发 placement
+    val visibleCount by remember(pageFactory) {
+        derivedStateOf {
+            pageFactory.visiblePageCount(state.pageOffset + viewportHeightPx.coerceAtLeast(1))
+        }
+    }
 
     Layout(
         modifier = modifier
@@ -121,21 +139,27 @@ fun ScrollCanvasRenderer(
             .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
             .drawWithContent {
                 drawContent()
-                val fadeHeight = size.height * 0.05f
+                val soft = if (fadeSoftPx > 0f) fadeSoftPx else size.height * 0.05f
+                val topFade = topFadePx.coerceAtLeast(0f) + soft
+                val bottomFade = bottomFadePx.coerceAtLeast(0f) + soft
+                val topSolid = topFadePx.coerceAtLeast(0f) / topFade
+                val bottomSolid = bottomFadePx.coerceAtLeast(0f) / bottomFade
                 drawRect(
                     brush = Brush.verticalGradient(
                         0f to Color.Black,
+                        topSolid to Color.Black,
                         1f to Color.Transparent,
                         startY = 0f,
-                        endY = fadeHeight,
+                        endY = topFade,
                     ),
                     blendMode = BlendMode.DstOut,
                 )
                 drawRect(
                     brush = Brush.verticalGradient(
                         0f to Color.Transparent,
+                        1f - bottomSolid to Color.Black,
                         1f to Color.Black,
-                        startY = size.height - fadeHeight,
+                        startY = size.height - bottomFade,
                         endY = size.height,
                     ),
                     blendMode = BlendMode.DstOut,
@@ -197,114 +221,59 @@ fun ScrollCanvasRenderer(
                 )
             },
         content = {
-            // 3 个 PagePaneCanvas，对应 factory.curPage / nextPage / nextPlusPage
-            // page 高度 = page.height（典型 1800px，远 < 18-bit Constraints 上限）
-            val curPage = pageFactory.curPage
-            val nextPage = pageFactory.nextPage
-            val nextPlusPage = pageFactory.nextPlusPage
-
-            // 找 page 所属的 chapter layout 取 viewWidth / paddingLeft（page 自身不含这些）
-            // curPage 一定来自 state.currentChapter；nextPage 可能来自 cur 或 next chapter
-            val chapterViewWidth = state.currentChapter?.viewWidth
-                ?: state.nextChapter?.viewWidth ?: 1080
-            val chapterPaddingLeft = state.currentChapter?.paddingLeft
-                ?: state.nextChapter?.paddingLeft ?: 0
-
-            val revealForCur = revealHighlight?.takeIf { it.chapterIndex == curPage.chapterIndex }
-            val searchRangeForCur = if (searchHighlightChapterIndex == curPage.chapterIndex) {
-                searchHighlightCpRange
-            } else IntRange.EMPTY
-            val selectionRangeForCur = if (selectionChapterIndex == curPage.chapterIndex) {
-                selectionCpRange
-            } else IntRange.EMPTY
-
-            PagePaneCanvas(
-                page = curPage,
-                chapterViewWidth = chapterViewWidth,
-                chapterPaddingLeft = chapterPaddingLeft,
-                backgroundViewportHeight = viewportHeightPx.takeIf { it > 0 }?.toFloat(),
-                continuousEpubBackground = true,
-                contentPaint = contentPaint,
-                titlePaint = titlePaint,
-                chapterNumPaint = chapterNumPaint,
-                highlightSpecs = curPageHighlightSpecs,
-                bookmarkCps = curPageBookmarkCps,
-                revealHighlight = revealForCur,
-                searchHighlightCpRange = searchRangeForCur,
-                searchHighlightArgb = searchHighlightArgb,
-                selectionCpRange = selectionRangeForCur,
-                selectionArgb = selectionArgb,
-                readerBgArgb = readerBgArgb,
-            )
-            PagePaneCanvas(
-                page = nextPage,
-                chapterViewWidth = chapterViewWidth,
-                chapterPaddingLeft = chapterPaddingLeft,
-                backgroundViewportHeight = viewportHeightPx.takeIf { it > 0 }?.toFloat(),
-                continuousEpubBackground = true,
-                contentPaint = contentPaint,
-                titlePaint = titlePaint,
-                chapterNumPaint = chapterNumPaint,
-                highlightSpecs = nextPageHighlightSpecs,
-                bookmarkCps = nextPageBookmarkCps,
-                revealHighlight = revealHighlight?.takeIf { it.chapterIndex == nextPage.chapterIndex },
-                searchHighlightCpRange = if (searchHighlightChapterIndex == nextPage.chapterIndex) searchHighlightCpRange else IntRange.EMPTY,
-                searchHighlightArgb = searchHighlightArgb,
-                selectionCpRange = if (selectionChapterIndex == nextPage.chapterIndex) selectionCpRange else IntRange.EMPTY,
-                selectionArgb = selectionArgb,
-                readerBgArgb = readerBgArgb,
-            )
-            PagePaneCanvas(
-                page = nextPlusPage,
-                chapterViewWidth = chapterViewWidth,
-                chapterPaddingLeft = chapterPaddingLeft,
-                backgroundViewportHeight = viewportHeightPx.takeIf { it > 0 }?.toFloat(),
-                continuousEpubBackground = true,
-                contentPaint = contentPaint,
-                titlePaint = titlePaint,
-                chapterNumPaint = chapterNumPaint,
-                highlightSpecs = nextPlusPageHighlightSpecs,
-                bookmarkCps = nextPlusPageBookmarkCps,
-                revealHighlight = revealHighlight?.takeIf { it.chapterIndex == nextPlusPage.chapterIndex },
-                searchHighlightCpRange = if (searchHighlightChapterIndex == nextPlusPage.chapterIndex) searchHighlightCpRange else IntRange.EMPTY,
-                searchHighlightArgb = searchHighlightArgb,
-                selectionCpRange = if (selectionChapterIndex == nextPlusPage.chapterIndex) selectionCpRange else IntRange.EMPTY,
-                selectionArgb = selectionArgb,
-                readerBgArgb = readerBgArgb,
-            )
+            val pages = pageFactory.pagesFromCurrent(visibleCount)
+            for (page in pages) {
+                key(page.chapterIndex, page.pageIndex) {
+                    val layoutForPage = if (page.chapterIndex == state.currentChapter?.chapterIndex) {
+                        state.currentChapter
+                    } else state.nextChapter
+                    PagePaneCanvas(
+                        page = page,
+                        chapterViewWidth = layoutForPage?.viewWidth ?: 1080,
+                        chapterPaddingLeft = layoutForPage?.paddingLeft ?: 0,
+                        backgroundViewportHeight = viewportHeightPx.takeIf { it > 0 }?.toFloat(),
+                        continuousEpubBackground = true,
+                        contentPaint = contentPaint,
+                        titlePaint = titlePaint,
+                        chapterNumPaint = chapterNumPaint,
+                        highlightSpecs = highlightSpecsFor(page),
+                        bookmarkCps = bookmarkCpsFor(page),
+                        revealHighlight = revealHighlight?.takeIf { it.chapterIndex == page.chapterIndex },
+                        searchHighlightCpRange = if (searchHighlightChapterIndex == page.chapterIndex) searchHighlightCpRange else IntRange.EMPTY,
+                        searchHighlightArgb = searchHighlightArgb,
+                        selectionCpRange = if (selectionChapterIndex == page.chapterIndex) selectionCpRange else IntRange.EMPTY,
+                        selectionArgb = selectionArgb,
+                        readerBgArgb = readerBgArgb,
+                    )
+                }
+            }
+            // 末尾占位：下一章在加载（网络书取章 / 排版中）时填补不足一屏的空白
+            if (state.hasNextChapter() && state.nextChapter == null) {
+                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
+                    Text(
+                        text = "下一章加载中…",
+                        color = Color(placeholderArgb),
+                        fontSize = 14.sp,
+                        modifier = Modifier.padding(top = 48.dp),
+                    )
+                }
+            }
         },
     ) { measurables, constraints ->
-        check(measurables.size == 3) { "ScrollCanvasRenderer expects exactly 3 measurables (cur/next/nextPlus)" }
         val viewWidth = constraints.maxWidth
         val viewHeight = constraints.maxHeight
-
-        val curPage = pageFactory.curPage
-        val nextPage = pageFactory.nextPage
-        val nextPlusPage = pageFactory.nextPlusPage
-
-        val curH = curPage.height.toInt().coerceAtLeast(0)
-        val nextH = nextPage.height.toInt().coerceAtLeast(0)
-        val nextPlusH = nextPlusPage.height.toInt().coerceAtLeast(0)
-
-        val curPlaceable = measurables[0].measure(
-            Constraints.fixed(width = viewWidth, height = curH.coerceAtLeast(1)),
-        )
-        val nextPlaceable = measurables[1].measure(
-            Constraints.fixed(width = viewWidth, height = nextH.coerceAtLeast(1)),
-        )
-        val nextPlusPlaceable = measurables[2].measure(
-            Constraints.fixed(width = viewWidth, height = nextPlusH.coerceAtLeast(1)),
-        )
-
+        val pages = pageFactory.pagesFromCurrent(visibleCount)
+        val placeables = measurables.mapIndexed { index, measurable ->
+            val h = pages.getOrNull(index)?.height?.toInt() ?: viewHeight
+            measurable.measure(Constraints.fixed(width = viewWidth, height = h.coerceAtLeast(1)))
+        }
         layout(viewWidth, viewHeight) {
             // placement-only state read：pageOffset 高频变化只触发 Placement
-            val offset = state.pageOffset.toInt()
-            // curPage 顶相对视口顶在 y = -offset 处
-            curPlaceable.placeRelative(0, -offset)
-            // nextPage 紧跟 curPage 下方
-            nextPlaceable.placeRelative(0, -offset + curH)
-            // nextPlusPage 跟在 nextPage 下方
-            nextPlusPlaceable.placeRelative(0, -offset + curH + nextH)
+            var y = -state.pageOffset.toInt()
+            for (placeable in placeables) {
+                placeable.placeRelative(0, y)
+                y += placeable.height
+            }
         }
     }
 }

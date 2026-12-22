@@ -425,10 +425,15 @@ fun WebDavScreen(
                 )
                 SwitchRow(
                     title = "同步阅读进度",
-                    desc = "每次切换章节自动上传进度，多端读到哪同步",
+                    desc = "切章时上传；同一本地文件可跨设备匹配，不上传书籍正文",
                     checked = syncBookProgress,
                     onCheckedChange = { viewModel.setSyncBookProgress(it) },
                 )
+                TextButton(
+                    onClick = viewModel::pullProgressNow,
+                    enabled = syncBookProgress,
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                ) { Text("立即拉取阅读进度") }
                 SwitchRow(
                     title = "恢复时跳过本地书",
                     desc = "避免从其它设备恢复带来无效本地文件路径",

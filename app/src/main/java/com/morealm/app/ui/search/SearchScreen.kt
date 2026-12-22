@@ -45,6 +45,7 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.morealm.app.domain.entity.Book
+import com.morealm.app.domain.image.sourceImageModel
 import com.morealm.app.presentation.search.SearchResult
 import com.morealm.app.presentation.search.SearchViewModel
 import com.morealm.app.presentation.search.SourceSearchProgress
@@ -689,7 +690,12 @@ private fun OnlineResultItem(
             ) {
                 if (!result.coverUrl.isNullOrBlank()) {
                     AsyncImage(
-                        model = result.coverUrl,
+                        model = sourceImageModel(
+                            url = result.coverUrl!!,
+                            sourceIdentity = result.sourceUrl,
+                            book = result.searchBook?.toBook(),
+                            isCover = true,
+                        ),
                         contentDescription = result.title,
                         modifier = Modifier.fillMaxSize(),
                         contentScale = ContentScale.Crop,

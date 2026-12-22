@@ -43,7 +43,7 @@ class SimulationReadView(context: Context) : android.view.View(context) {
     private var isStarted = false
     private var isCancel = false
     private var isNext = true
-    private var noNext = false
+    private var blockedDrag = false
     private var directionSet = false
 
     // Slop for distinguishing tap from drag
@@ -222,6 +222,8 @@ class SimulationReadView(context: Context) : android.view.View(context) {
                 " currentIdleId=${idleBitmap?.let { System.identityHashCode(it) } ?: "null"}" +
                 " force=$force key=$key",
         )
+        // 切章时新布局有一帧尚未可用，不能用空结果覆盖刚落定的页面，也不能缓存失败的 key。
+        if (bitmap == null || bitmap.isRecycled) return
         lastIdleKey = key
         idleBitmap = bitmap
         if (!isMoved && !isRunning) postInvalidate()
@@ -229,8 +231,8 @@ class SimulationReadView(context: Context) : android.view.View(context) {
 
     /**
      * 主题 / 字号 / 字体 / 字色 等"内容签名未变但像素一定变"的参数变化后，由
-     * [SimulationPager.update] 调用 —— 强制解除 [idleBitmapPinned] 并清掉
-     * dedupe key，让随后一次 [setIdleBitmap] 一定能落地。
+     * [SimulationPager.update] 调用 —— 解除 [idleBitmapPinned]，
+     * 让 [setIdleBitmap] 按内容签名判断是否重绘。
      *
      * 没有这步的旧行为：翻完一页 [onAnimStop] 自动 pin 了 idleBitmap；此时
      * 用户点日夜间按钮 / 改字号 → SimulationPager 进 update lambda → 调
@@ -239,8 +241,8 @@ class SimulationReadView(context: Context) : android.view.View(context) {
      * 或退出重进才刷新。
      */
     fun unpinIdleBitmap() {
+        // 页码、布局、主题与尺寸均包含在 key 中；普通重组无需反复分配整张位图。
         idleBitmapPinned = false
-        lastIdleKey = null
     }
 
     // ── Long press detection ──
@@ -357,8 +359,12 @@ class SimulationReadView(context: Context) : android.view.View(context) {
                     // out from underneath the new selection.
                     longPressHandled = false
                 } else if (!isMoved) {
-                    // Tap — determine zone
-                    handleTap(event.x, event.y)
+                    // 被首尾边界拒绝的拖动仍是拖动，不能把抬手位置当反向点击。
+                    val dx = event.x - startX
+                    val dy = event.y - startY
+                    if (!blockedDrag && dx * dx + dy * dy <= slopSquare) {
+                        handleTap(event.x, event.y)
+                    }
                 } else {
                     // Drag end — start commit/cancel animation
                     onAnimStart()
@@ -459,6 +465,7 @@ class SimulationReadView(context: Context) : android.view.View(context) {
 
     // ── Scroll (drag) handling — Ported from the reference implementation HorizontalPageDelegate.onScroll ──
     private fun onScroll(x: Float, y: Float) {
+        if (blockedDrag) return
         if (!isMoved) {
             val deltaX = (x - startX).toInt()
             val deltaY = (y - startY).toInt()
@@ -468,14 +475,14 @@ class SimulationReadView(context: Context) : android.view.View(context) {
                 if (x - startX > 0) {
                     // Dragging right → prev page
                     if (canTurnPrev?.invoke() != true) {
-                        noNext = true
+                        blockedDrag = true
                         return
                     }
                     isNext = false
                 } else {
                     // Dragging left → next page
                     if (canTurnNext?.invoke() != true) {
-                        noNext = true
+                        blockedDrag = true
                         return
                     }
                     isNext = true
@@ -675,7 +682,7 @@ class SimulationReadView(context: Context) : android.view.View(context) {
     // ── Reset — 参照实现 PageDelegate.onDown ──
     private fun onDown() {
         isMoved = false
-        noNext = false
+        blockedDrag = false
         isRunning = false
         isCancel = false
         directionSet = false

@@ -57,6 +57,7 @@ internal class RhinoCompiledScript(
     override fun eval(scope: Scriptable, coroutineContext: CoroutineContext?): Any? {
         val cx = Context.enter() as RhinoContext
         val previousCoroutineContext = cx.coroutineContext
+        val previousAllowScriptRun = cx.allowScriptRun
         if (coroutineContext != null && coroutineContext[Job] != null) {
             cx.coroutineContext = coroutineContext
         }
@@ -68,6 +69,7 @@ internal class RhinoCompiledScript(
             val ret = script.exec(cx, scope)
             result = engine.unwrapReturnValue(ret)
         } catch (re: RhinoException) {
+            re.cancellationCause()?.let { throw it }
             val line = if (re.lineNumber() == 0) -1 else re.lineNumber()
             val msg: String = if (re is JavaScriptException) {
                 re.value.toString()
@@ -77,9 +79,18 @@ internal class RhinoCompiledScript(
             val se = ScriptException(msg, re.sourceName(), line)
             se.initCause(re)
             throw se
+        } catch (soe: StackOverflowError) {
+            // Compiled jsLib code uses this path, so it needs the same boundary as
+            // RhinoScriptEngine.eval. Otherwise a bad library can escape the normal
+            // source error handling and take down the process.
+            val se = ScriptException(
+                "JS 引擎栈溢出 (Rhino StackOverflow)，请检查书源 jsLib 或原型链",
+            )
+            se.initCause(soe)
+            throw se
         } finally {
             cx.coroutineContext = previousCoroutineContext
-            cx.allowScriptRun = false
+            cx.allowScriptRun = previousAllowScriptRun
             cx.recursiveCount--
             Context.exit()
         }
@@ -88,8 +99,11 @@ internal class RhinoCompiledScript(
 
     override suspend fun evalSuspend(scope: Scriptable): Any? {
         val cx = Context.enter() as RhinoContext
+        val previousCoroutineContext = cx.coroutineContext
+        val previousAllowScriptRun = cx.allowScriptRun
         var ret: Any?
         withContext(VMBridgeReflect.contextLocal.asContextElement()) {
+            cx.coroutineContext = kotlin.coroutines.coroutineContext
             cx.allowScriptRun = true
             cx.recursiveCount++
             try {
@@ -112,6 +126,7 @@ internal class RhinoCompiledScript(
                     }
                 }
             } catch (re: RhinoException) {
+                re.cancellationCause()?.let { throw it }
                 val line = if (re.lineNumber() == 0) -1 else re.lineNumber()
                 val msg: String = if (re is JavaScriptException) {
                     re.value.toString()
@@ -123,8 +138,15 @@ internal class RhinoCompiledScript(
                 throw se
             } catch (var14: IOException) {
                 throw ScriptException(var14)
+            } catch (soe: StackOverflowError) {
+                val se = ScriptException(
+                    "JS 引擎栈溢出 (Rhino StackOverflow, suspend)，请检查书源 jsLib 或原型链",
+                )
+                se.initCause(soe)
+                throw se
             } finally {
-                cx.allowScriptRun = false
+                cx.coroutineContext = previousCoroutineContext
+                cx.allowScriptRun = previousAllowScriptRun
                 cx.recursiveCount--
                 Context.exit()
             }

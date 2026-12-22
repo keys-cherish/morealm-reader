@@ -1,6 +1,7 @@
 package com.morealm.app.domain.analyzeRule
 
 import android.app.Application
+import com.morealm.app.domain.analyzeRule.AnalyzeRule.Companion.setChapter
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -10,6 +11,50 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(application = Application::class, manifest = Config.NONE, sdk = [28])
 class SourceRuleBridgeTest {
+    @Test fun `regex only search link extracts the first href from an element`() {
+        val item = org.jsoup.Jsoup.parse("""<li><span class="s2"><a href="/52_52361/" target="_blank">测试书</a></span></li>""").selectFirst("li")!!
+        val rule = AnalyzeRule().setContent(item, "https://test.invalid/search")
+        rule.setRedirectUrl("https://test.invalid/search")
+        assertEquals("/52_52361/", rule.getString("""##<a\s*href="([^"]+)"##${'$'}1###"""))
+        assertEquals("https://test.invalid/52_52361/", rule.getString("""##<a\s*href="([^"]+)"##${'$'}1###""", isUrl = true))
+    }
+
+    @Test fun `empty selector ranges return no elements and allow fallback`() {
+        val rule = AnalyzeRule().setContent("<p>备用正文</p>")
+        for (selector in listOf("#list dd[12:-1]", "dd[0:-1]", "dd[1:-1]", "dd[!0:-1]")) {
+            assertTrue(selector, rule.getElements(selector).isEmpty())
+        }
+        assertEquals("备用正文", rule.getString("#list dd[12:-1]@text||p@text"))
+    }
+
+    @Test fun `nonempty selector ranges preserve inclusive reverse and exclusion semantics`() {
+        val rule = AnalyzeRule().setContent("<p>甲</p><p>乙</p><p>丙</p><p>丁</p>")
+        assertEquals(listOf("乙", "丙", "丁"), rule.getStringList("p[1:-1]@text"))
+        assertEquals(listOf("丁", "丙", "乙"), rule.getStringList("p[-1:1]@text"))
+        assertEquals(listOf("甲", "丙"), rule.getStringList("p[0:-1:2]@text"))
+        assertEquals(listOf("甲", "丁"), rule.getStringList("p[!1:2]@text"))
+        assertEquals(4, rule.getElements("p").size)
+    }
+
+    @Test fun `chained selectors and html extraction do not mutate the source document`() {
+        val doc = org.jsoup.Jsoup.parse("""<section><div><a href="/book">书名</a><script>metadata</script><style>p {color:red}</style></div></section>""")
+        val original = doc.outerHtml()
+        val rule = AnalyzeRule().setContent(doc)
+        assertEquals(1, rule.getElements("section@div@a").size)
+        assertEquals("书名", rule.getString("section@div@a@text"))
+        val html = rule.getString("div@html")
+        assertFalse(html.contains("<script"))
+        assertFalse(html.contains("<style"))
+        assertEquals(original, doc.outerHtml())
+    }
+
+    @Test fun `map jsonpath and bare keys both extract search titles`() {
+        val rule = AnalyzeRule().setContent(linkedMapOf("name" to "测试书", "author" to "作者"))
+        assertEquals("测试书", rule.getString("$.name"))
+        assertEquals("测试书", rule.getString("name"))
+        assertEquals("作者", rule.getString("$['author']"))
+    }
+
     @Test fun `library and current element bridge compose in a search name rule`() {
         val source = com.morealm.app.domain.entity.BookSource(
             bookSourceUrl = "https://test.invalid/",
@@ -43,5 +88,33 @@ class SourceRuleBridgeTest {
             }
             assertEquals("甲", JsExtensions.getString("p@text"))
         }
+    }
+
+    @Test fun `real book and chapter expose source aliases and persist variables`() {
+        val book = com.morealm.app.domain.entity.Book(
+            id = "https://test.invalid/book/1",
+            title = "测试书",
+            bookUrl = "https://test.invalid/book/1",
+        )
+        val chapter = com.morealm.app.domain.entity.BookChapter(
+            id = "${book.id}#0",
+            bookId = book.id,
+            index = 0,
+            title = "第一章",
+            url = "https://test.invalid/book/1/1",
+        )
+        val rule = AnalyzeRule(book)
+            .setContent("<p>正文</p>")
+            .setChapter(chapter)
+
+        assertEquals("测试书", rule.evalJS("book.name").toString())
+        assertEquals(book.bookUrl, rule.evalJS("book.bookUrl").toString())
+        assertEquals(chapter.bookId, rule.evalJS("chapter.bookUrl").toString())
+        assertEquals("第一章", rule.evalJS("title").toString())
+
+        rule.put("chapterToken", "chapter-value")
+        assertEquals("chapter-value", chapter.getVariable("chapterToken"))
+        assertEquals("chapter-value", rule.get("chapterToken"))
+        assertEquals("{\"chapterToken\":\"chapter-value\"}", chapter.variable)
     }
 }

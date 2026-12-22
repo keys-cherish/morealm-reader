@@ -2,9 +2,12 @@ package com.morealm.app.domain.entity
 
 import androidx.room.ColumnInfo
 import androidx.room.Entity
+import androidx.room.Ignore
 import androidx.room.Index
 import androidx.room.PrimaryKey
+import com.morealm.app.domain.analyzeRule.RuleDataInterface
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
 
 @Serializable
 @Entity(
@@ -17,7 +20,7 @@ import kotlinx.serialization.Serializable
 )
 data class Book(
     @PrimaryKey val id: String,
-    val title: String,
+    var title: String,
     val author: String = "",
     val coverUrl: String? = null,
     /**
@@ -53,7 +56,7 @@ data class Book(
     val originName: String = "",
     val kind: String? = null,
     val customTag: String? = null,
-    val variable: String? = null,
+    var variable: String? = null,
 
     // Timestamps
     val addedAt: Long = System.currentTimeMillis(),
@@ -122,7 +125,7 @@ data class Book(
      */
     @ColumnInfo(defaultValue = "{}")
     val extras: String = "{}",
-) {
+) : RuleDataInterface {
     /**
      * 展示用封面：自定义封面优先，空则退回原封面。
      *
@@ -132,6 +135,54 @@ data class Book(
      */
     val displayCoverUrl: String?
         get() = customCoverUrl?.takeIf { it.isNotBlank() } ?: coverUrl
+
+    /** Legado rule scripts use `book.name`; MoRealm stores the same value as title. */
+    @get:Ignore
+    @kotlinx.serialization.Transient
+    var name: String
+        get() = title
+        set(value) {
+            title = value
+        }
+
+    /** Variables written by source rules are carried with the web book. */
+    @delegate:Ignore
+    @get:Ignore
+    @kotlinx.serialization.Transient
+    override val variableMap: HashMap<String, String> by lazy {
+        variable?.let {
+            runCatching { Json.decodeFromString<HashMap<String, String>>(it) }.getOrNull()
+        } ?: HashMap()
+    }
+
+    override fun putBigVariable(key: String, value: String?) {
+        if (value == null) variableMap.remove(key) else variableMap[key] = value
+    }
+
+    override fun getBigVariable(key: String): String? = null
+
+    override fun putVariable(key: String, value: String?): Boolean {
+        super.putVariable(key, value)
+        // Some local-book paths use this legacy column for a plain error/content
+        // string. Do not destroy that value merely because a rule bridge touched
+        // the object; web-book JSON variables still persist normally.
+        if (canPersistRuleVariables()) {
+            variable = if (variableMap.isEmpty()) null else {
+                Json.encodeToString(
+                    kotlinx.serialization.serializer<HashMap<String, String>>(),
+                    variableMap,
+                )
+            }
+        }
+        return true
+    }
+
+    private fun canPersistRuleVariables(): Boolean {
+        val raw = variable?.trim().orEmpty()
+        return raw.isEmpty() || runCatching {
+            Json.parseToJsonElement(raw) is kotlinx.serialization.json.JsonObject
+        }.getOrDefault(false)
+    }
 }
 
 @Serializable

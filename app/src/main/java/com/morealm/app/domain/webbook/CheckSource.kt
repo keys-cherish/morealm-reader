@@ -2,6 +2,8 @@ package com.morealm.app.domain.webbook
 
 import com.morealm.app.domain.entity.BookSource
 import com.morealm.app.core.log.AppLog
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
@@ -35,20 +37,25 @@ object CheckSource {
         val contentOk: Boolean = false,
         val error: String? = null,
     ) {
-        val isValid: Boolean get() = searchOk
+        val isValid: Boolean get() = searchOk && bookInfoOk && tocOk && contentOk && error == null
         val score: Int get() = listOf(searchOk, bookInfoOk, tocOk, contentOk).count { it }
     }
 
     /**
      * 校验单个书源
      */
-    suspend fun check(source: BookSource): CheckResult = withContext(Dispatchers.IO) {
+    suspend fun check(source: BookSource): CheckResult = check(source, DefaultSourceWorkflow)
+
+    internal suspend fun check(source: BookSource, workflow: SourceWorkflow): CheckResult = withContext(Dispatchers.IO) {
         val result = CheckResult(source.bookSourceUrl, source.bookSourceName)
         try {
             // Step 1: 搜索
             coroutineContext.ensureActive()
             val searchBooks = withTimeout(TIMEOUT_MS) {
-                WebBook.searchBookAwait(source, TEST_KEYWORD)
+                workflow.search(
+                    source,
+                    source.ruleSearch?.checkKeyWord?.takeIf { it.isNotBlank() } ?: TEST_KEYWORD,
+                ) {}
             }
             if (searchBooks.isEmpty()) {
                 return@withContext result.copy(error = "搜索无结果")
@@ -57,42 +64,42 @@ object CheckSource {
 
             // Step 2: 详情
             coroutineContext.ensureActive()
-            val book = searchBooks.first()
+            var book = searchBooks.first()
             try {
                 withTimeout(TIMEOUT_MS) {
-                    WebBook.getBookInfoAwait(source, book)
+                    book = workflow.info(source, book) {}
                 }
             } catch (e: Exception) {
+                coroutineContext.ensureActive()
+                if (e is CancellationException && e !is TimeoutCancellationException) throw e
                 return@withContext step1.copy(error = "详情失败: ${e.message?.take(50)}")
             }
             val step2 = step1.copy(bookInfoOk = true)
 
             // Step 3: 目录
             coroutineContext.ensureActive()
-            val tocUrl = book.tocUrl.ifEmpty { book.bookUrl }
             val chapters = try {
                 withTimeout(TIMEOUT_MS) {
-                    WebBook.getChapterListAwait(source, book.bookUrl, tocUrl)
+                    workflow.chapters(source, book) {}
                 }
             } catch (e: Exception) {
+                coroutineContext.ensureActive()
+                if (e is CancellationException && e !is TimeoutCancellationException) throw e
                 return@withContext step2.copy(error = "目录失败: ${e.message?.take(50)}")
             }
-            if (chapters.isEmpty()) {
-                return@withContext step2.copy(error = "目录为空")
-            }
+            val chapter = chapters.firstReadableChapter(book.bookUrl)
+                ?: return@withContext step2.copy(error = "目录中没有可阅读章节")
             val step3 = step2.copy(tocOk = true)
 
             // Step 4: 正文
             coroutineContext.ensureActive()
             val content = try {
                 withTimeout(TIMEOUT_MS) {
-                    WebBook.getContentAwait(
-                        source,
-                        chapters.first().url,
-                        chapters.getOrNull(1)?.url,
-                    )
+                    workflow.content(source, book, chapter) {}
                 }
             } catch (e: Exception) {
+                coroutineContext.ensureActive()
+                if (e is CancellationException && e !is TimeoutCancellationException) throw e
                 return@withContext step3.copy(error = "正文失败: ${e.message?.take(50)}")
             }
             if (content.isBlank()) {
@@ -101,6 +108,8 @@ object CheckSource {
 
             step3.copy(contentOk = true)
         } catch (e: Exception) {
+            coroutineContext.ensureActive()
+            if (e is CancellationException && e !is TimeoutCancellationException) throw e
             result.copy(error = e.message?.take(80) ?: "未知错误")
         }
     }
@@ -115,8 +124,10 @@ object CheckSource {
         concurrency: Int = 4,
         onResult: (index: Int, result: CheckResult) -> Unit = { _, _ -> },
     ): List<CheckResult> = withContext(Dispatchers.IO) {
+        require(concurrency > 0) { "并发数必须大于零" }
         val results = Array<CheckResult?>(sources.size) { null }
         val semaphore = Semaphore(concurrency)
+        val callbackLock = Any()
 
         val jobs = sources.mapIndexed { index, source ->
             launch {
@@ -124,8 +135,14 @@ object CheckSource {
                 try {
                     coroutineContext.ensureActive()
                     val result = check(source)
+                    coroutineContext.ensureActive()
                     results[index] = result
-                    onResult(index, result)
+                    // The workers finish concurrently. Serialize the callback so callers
+                    // can safely publish progress and persist per-source state without
+                    // losing increments or emitting out-of-order mutable snapshots.
+                    synchronized(callbackLock) {
+                        onResult(index, result)
+                    }
                     AppLog.debug("CheckSource", "${source.bookSourceName}: score=${result.score}/4 ${result.error ?: "OK"}")
                 } finally {
                     semaphore.release()

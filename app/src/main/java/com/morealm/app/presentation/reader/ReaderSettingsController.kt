@@ -143,8 +143,8 @@ class ReaderSettingsController(
         .stateIn(scope, SharingStarted.Eagerly, 1.4f)
 
     val fontFamily: StateFlow<String> = activeStyle
-        .map { it?.fontFamily ?: "noto_serif_sc" }
-        .stateIn(scope, SharingStarted.Eagerly, "noto_serif_sc")
+        .map { it?.fontFamily ?: "noto_sans_sc" }
+        .stateIn(scope, SharingStarted.Eagerly, "noto_sans_sc")
 
     /**
      * 阅读器当前应用的 [Typeface]。组合 [fontFamily]（内置字体键）和 [customFontUri]
@@ -175,8 +175,12 @@ class ReaderSettingsController(
         .map { it?.paragraphIndent?.count { c -> c == '　' } ?: 2 }
         .stateIn(scope, SharingStarted.Eagerly, 2)
 
-    val marginHorizontal: StateFlow<Int> = activeStyle
+    val marginLeft: StateFlow<Int> = activeStyle
         .map { it?.paddingLeft ?: 24 }
+        .stateIn(scope, SharingStarted.Eagerly, 24)
+
+    val marginRight: StateFlow<Int> = activeStyle
+        .map { it?.paddingRight ?: 24 }
         .stateIn(scope, SharingStarted.Eagerly, 24)
 
     val marginTop: StateFlow<Int> = activeStyle
@@ -367,7 +371,9 @@ class ReaderSettingsController(
     fun setFirstLineIndent(count: Int) =
         updateStyle { it.copy(paragraphIndent = "　".repeat(count.coerceIn(0, 4))) }
 
-    fun setMarginHorizontal(value: Int) = updateStyle { it.copy(paddingLeft = value, paddingRight = value) }
+    fun setMarginLeft(value: Int) = updateStyle { it.copy(paddingLeft = value) }
+
+    fun setMarginRight(value: Int) = updateStyle { it.copy(paddingRight = value) }
 
     fun setMarginTop(value: Int) = updateStyle { it.copy(paddingTop = value) }
 

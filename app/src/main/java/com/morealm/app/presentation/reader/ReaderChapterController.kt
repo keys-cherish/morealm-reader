@@ -9,6 +9,7 @@ import com.morealm.app.domain.entity.Book
 import com.morealm.app.domain.entity.BookChapter
 import com.morealm.app.domain.entity.BookSource
 import com.morealm.app.domain.entity.BookFormat
+import com.morealm.app.domain.image.SourceImageMarkup
 import com.morealm.app.domain.parser.EpubParser
 import com.morealm.app.domain.parser.LocalBookParser
 import com.morealm.app.domain.reader.scroll.ScrollChapterContent
@@ -1113,9 +1114,20 @@ class ReaderChapterController(
                 try {
                     val source = sourceRepo.getByUrl(sourceUrl) ?: return@launch
                     val webChapters = _chapters.value.map { ch ->
-                        ChapterResult(title = ch.title, url = ch.url)
+                        ChapterResult(
+                            title = ch.title,
+                            url = ch.url,
+                            isVolume = ch.isVolume,
+                            variable = ch.variable,
+                        )
                     }
-                    CacheBook.preload(source, webChapters, currentIndex, preloadCount = 5)
+                    CacheBook.preload(
+                        source,
+                        webChapters,
+                        currentIndex,
+                        preloadCount = 5,
+                        book = book,
+                    )
                     AppLog.debug("Chapter", "Web book pre-cache around chapter $currentIndex")
                 } catch (e: Exception) {
                     AppLog.warn("Chapter", "Web pre-cache failed", e)
@@ -1195,6 +1207,7 @@ class ReaderChapterController(
                     tocUrl = detailed.tocUrl.ifBlank { null },
                     description = detailed.intro?.ifBlank { book.description } ?: book.description,
                     coverUrl = detailed.coverUrl ?: book.coverUrl,
+                    variable = detailed.variable ?: book.variable,
                     hasDetail = true,
                 )
                 bookRepo.update(updated)
@@ -1205,11 +1218,21 @@ class ReaderChapterController(
             }
         }
 
-        val webChapters = WebBook.getChapterListAwait(source, book.bookUrl, tocUrl)
+        val webChapters = WebBook.getChapterListAwait(
+            source,
+            book.bookUrl,
+            tocUrl,
+            book = book,
+        )
         return webChapters.mapIndexed { i, ch ->
             BookChapter(
                 id = "${bookId}_$i", bookId = bookId,
-                index = i, title = ch.title, url = ch.url,
+                index = i,
+                title = ch.title,
+                url = ch.url,
+                nextUrl = webChapters.getOrNull(i + 1)?.url,
+                isVolume = ch.isVolume,
+                variable = ch.variable,
             )
         }
     }
@@ -1232,10 +1255,32 @@ class ReaderChapterController(
         }
 
         val cached = CacheBook.getContent(sourceUrl, chapter.url)
-        if (cached != null) return sanitizeWebChapterContent(cached)
+        if (cached != null) {
+            val sanitized = sanitizeWebChapterContent(cached)
+            return SourceImageMarkup.bindNetworkImages(
+                content = sanitized,
+                source = source,
+                book = book,
+                chapter = chapter,
+                baseUrl = chapter.url,
+            )
+        }
 
         val nextUrl = _chapters.value.getOrNull(index + 1)?.url
-        val content = WebBook.getContentAwait(source, chapter.url, nextUrl)
+        val oldBookVariable = book.variable
+        val oldChapterVariable = chapter.variable
+        val oldChapterTitle = chapter.title
+        val content = WebBook.getContentAwait(
+            source,
+            chapter.url,
+            nextUrl,
+            book = book,
+            chapter = chapter,
+        )
+        if (book.variable != oldBookVariable) bookRepo.update(book)
+        if (chapter.variable != oldChapterVariable || chapter.title != oldChapterTitle) {
+            bookRepo.updateChapter(chapter)
+        }
         AppLog.info(
             "ChapterIdxDebug",
             "loadWebChapterContent FETCHED idx=$index title=\"${chapter.title}\"" +
@@ -1252,7 +1297,13 @@ class ReaderChapterController(
         if (content.isNotBlank() && sanitized == content) {
             CacheBook.putContent(sourceUrl, chapter.url, content)
         }
-        return sanitized
+        return SourceImageMarkup.bindNetworkImages(
+            content = sanitized,
+            source = source,
+            book = book,
+            chapter = chapter,
+            baseUrl = chapter.url,
+        )
     }
 
     fun sanitizeWebChapterContent(content: String): String {
@@ -1497,7 +1548,7 @@ class ReaderChapterController(
         val textCandidates = LinkedHashSet<String>()
         for (href in links.map { it.href }.distinct()) {
             when {
-                href.startsWith("http://", ignoreCase = true) ||
+                href.startsWith("epub-audio:") || href.startsWith("http://", ignoreCase = true) ||
                     href.startsWith("https://", ignoreCase = true) -> direct.add(href)
                 resolveEpubLinkChapterIndex(
                     href = href,
@@ -1681,6 +1732,13 @@ class ReaderChapterController(
             val replaced = if (hasRules) applyLoadedReplaceRulesSync(text) else text
             if (mode == 0) replaced else ChineseConverter.convert(replaced, mode)
         }
+    }
+
+    /** XHTML 文本节点与结构化 span 使用同一套净化、繁简规则；标签和 CSS 不参与替换。 */
+    internal fun transformStructuredText(text: String): String {
+        val replaced = if (cachedReplaceRules.isNotEmpty()) applyLoadedReplaceRulesSync(text) else text
+        val mode = chineseConvertMode()
+        return if (mode == 0) replaced else ChineseConverter.convert(replaced, mode)
     }
 
     // ── Error Content Helpers ──

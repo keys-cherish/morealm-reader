@@ -99,6 +99,7 @@ object RhinoScriptEngine : AbstractScriptEngine(), Invocable, Compilable {
     ): Any? {
         val cx = Context.enter() as RhinoContext
         val previousCoroutineContext = cx.coroutineContext
+        val previousAllowScriptRun = cx.allowScriptRun
         if (coroutineContext != null && coroutineContext[Job] != null) {
             cx.coroutineContext = coroutineContext
         }
@@ -111,6 +112,7 @@ object RhinoScriptEngine : AbstractScriptEngine(), Invocable, Compilable {
             filename = filename ?: "<Unknown source>"
             ret = cx.evaluateReader(scope, reader, filename, 1, null)
         } catch (re: RhinoException) {
+            re.cancellationCause()?.let { throw it }
             val line = if (re.lineNumber() == 0) -1 else re.lineNumber()
             val msg: String = if (re is JavaScriptException) {
                 re.value.toString()
@@ -157,7 +159,7 @@ object RhinoScriptEngine : AbstractScriptEngine(), Invocable, Compilable {
             throw se
         } finally {
             cx.coroutineContext = previousCoroutineContext
-            cx.allowScriptRun = false
+            cx.allowScriptRun = previousAllowScriptRun
             cx.recursiveCount--
             Context.exit()
         }
@@ -167,8 +169,14 @@ object RhinoScriptEngine : AbstractScriptEngine(), Invocable, Compilable {
     @Throws(ContinuationPending::class)
     override suspend fun evalSuspend(reader: Reader, scope: Scriptable): Any? {
         val cx = Context.enter() as RhinoContext
+        val previousCoroutineContext = cx.coroutineContext
+        val previousAllowScriptRun = cx.allowScriptRun
         var ret: Any?
         withContext(VMBridgeReflect.contextLocal.asContextElement()) {
+            // A suspend eval can be entered from a host callback while another
+            // script is active on this Rhino Context. Keep the outer context
+            // visible to nested host calls and restore it on every exit path.
+            cx.coroutineContext = kotlin.coroutines.coroutineContext
             cx.allowScriptRun = true
             cx.recursiveCount++
             try {
@@ -194,6 +202,7 @@ object RhinoScriptEngine : AbstractScriptEngine(), Invocable, Compilable {
                     }
                 }
             } catch (re: RhinoException) {
+                re.cancellationCause()?.let { throw it }
                 val line = if (re.lineNumber() == 0) -1 else re.lineNumber()
                 val msg: String = if (re is JavaScriptException) {
                     re.value.toString()
@@ -219,7 +228,8 @@ object RhinoScriptEngine : AbstractScriptEngine(), Invocable, Compilable {
                 se.initCause(soe)
                 throw se
             } finally {
-                cx.allowScriptRun = false
+                cx.coroutineContext = previousCoroutineContext
+                cx.allowScriptRun = previousAllowScriptRun
                 cx.recursiveCount--
                 Context.exit()
             }
@@ -314,12 +324,11 @@ object RhinoScriptEngine : AbstractScriptEngine(), Invocable, Compilable {
     override fun getRuntimeScope(bindings: ScriptBindings): Scriptable {
         val cx = Context.enter()
         try {
-            // FIX: previously `cx.initStandardObjects()` was used as the prototype, which
-            // only exposes ECMA built-ins. Book sources commonly call `importClass(...)` /
-            // `importPackage(...)` (Mozilla Rhino top-level helpers from ImporterTopLevel).
-            // RhinoTopLevel extends ImporterTopLevel, so promoting it to the prototype
-            // chain restores those globals.
-            bindings.prototype = _topLevel ?: cx.initStandardObjects()
+            // Every request gets its own ImporterTopLevel. Reusing the engine singleton here
+            // makes mutable standard prototypes (`Object.prototype`, `Array.prototype`, ...)
+            // leak from one source/jsLib into every later request. A fresh top level retains
+            // importClass/importPackage while keeping built-in object state request-local.
+            bindings.prototype = RhinoTopLevel(cx, this)
         } finally {
             Context.exit()
         }

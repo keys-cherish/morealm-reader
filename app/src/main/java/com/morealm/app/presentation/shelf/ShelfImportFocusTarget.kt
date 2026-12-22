@@ -21,13 +21,13 @@ internal fun resolveShelfImportFocusIndex(
 ): Int? {
     return when (target) {
         is ShelfImportFocusTarget.FolderTarget -> {
-            if (currentFolderId != null) null else visibleFolderIds.indexOf(target.folderId).takeIf { it >= 0 }
+            visibleFolderIds.indexOf(target.folderId).takeIf { it >= 0 }
         }
         is ShelfImportFocusTarget.BookTarget -> {
             val book = allBooks.find { it.id == target.bookId } ?: return null
             if (currentFolderId != book.folderId) return null
             val bookIndex = visibleBookIds.indexOf(target.bookId).takeIf { it >= 0 } ?: return null
-            bookIndex + if (currentFolderId == null) visibleFolderIds.size else 0
+            bookIndex + visibleFolderIds.size
         }
     }
 }

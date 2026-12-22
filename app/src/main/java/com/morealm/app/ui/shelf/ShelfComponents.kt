@@ -39,13 +39,18 @@ import coil.request.ImageRequest
 import coil.size.Size
 import com.morealm.app.domain.entity.Book
 import com.morealm.app.domain.entity.BookFormat
+import com.morealm.app.domain.image.sourceImageModel
 import com.morealm.app.presentation.shelf.ShelfReadingState
 import com.morealm.app.presentation.shelf.shelfReadingState
 import com.morealm.app.ui.theme.LocalMoRealmColors
 import java.io.File
 
 /** Resolve cover URL to a Coil-compatible data source */
-private fun resolveCoverData(coverUrl: String?): Any? {
+private fun resolveCoverData(
+    coverUrl: String?,
+    sourceIdentity: String? = null,
+    book: Book? = null,
+): Any? {
     if (coverUrl == null) return null
     // Local file path — use File object for reliable Coil loading
     if (coverUrl.startsWith("/")) {
@@ -54,7 +59,7 @@ private fun resolveCoverData(coverUrl: String?): Any? {
         return file
     }
     // Content URI or HTTP URL — use as-is
-    return coverUrl
+    return sourceImageModel(coverUrl, sourceIdentity, book = book, isCover = true)
 }
 
 // ── Generated cover for books without cover images ──
@@ -225,9 +230,20 @@ fun BookGridItem(
             val displayCover = book.displayCoverUrl
             if (displayCover != null) {
                 val context = LocalContext.current
-                val imageRequest = remember(context, displayCover) {
+                val imageRequest = remember(
+                    context,
+                    displayCover,
+                    book.sourceUrl,
+                    book.sourceId,
+                    book.origin,
+                    book.id,
+                ) {
                     ImageRequest.Builder(context)
-                        .data(resolveCoverData(displayCover))
+                        .data(resolveCoverData(
+                            displayCover,
+                            book.sourceUrl ?: book.sourceId ?: book.origin,
+                            book,
+                        ))
                         .size(240, 340)
                         .crossfade(80)
                         .memoryCachePolicy(CachePolicy.ENABLED)
@@ -398,7 +414,11 @@ fun ContinueReadingCard(
                     val context = LocalContext.current
                     AsyncImage(
                         model = ImageRequest.Builder(context)
-                            .data(resolveCoverData(displayCover))
+                        .data(resolveCoverData(
+                            displayCover,
+                            book.sourceUrl ?: book.sourceId ?: book.origin,
+                            book,
+                        ))
                             .size(112, 152)
                             .crossfade(80)
                             .memoryCachePolicy(CachePolicy.ENABLED)
@@ -920,9 +940,20 @@ fun BookListItem(
             val displayCover = book.displayCoverUrl
             if (displayCover != null) {
                 val context = LocalContext.current
-                val imageRequest = remember(context, displayCover) {
+                val imageRequest = remember(
+                    context,
+                    displayCover,
+                    book.sourceUrl,
+                    book.sourceId,
+                    book.origin,
+                    book.id,
+                ) {
                     ImageRequest.Builder(context)
-                        .data(resolveCoverData(displayCover))
+                            .data(resolveCoverData(
+                                displayCover,
+                                book.sourceUrl ?: book.sourceId ?: book.origin,
+                                book,
+                            ))
                         .size(180, 252)
                         .crossfade(80)
                         .memoryCachePolicy(CachePolicy.ENABLED)

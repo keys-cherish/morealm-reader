@@ -117,7 +117,7 @@ class AutoFolderManager @Inject constructor(
             if (peer.tagsAssignedBy == TagAssignSource.MANUAL) continue
             if (peer.groupLocked) continue
             if (peer.folderId == null) {
-                bookRepo.update(peer.copy(folderId = groupId))
+                bookRepo.changeFolder(peer, groupId)
             }
         }
 

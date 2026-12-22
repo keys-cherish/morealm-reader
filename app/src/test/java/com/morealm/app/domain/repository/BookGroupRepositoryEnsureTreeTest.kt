@@ -143,6 +143,9 @@ private class FakeBookGroupDao : BookGroupDao {
         unused<Unit>("deleteById")
     }
     override suspend fun getAllGroupsSync(): List<BookGroup> = unused("getAllGroupsSync")
+    override suspend fun deleteFolderBooks(ids: List<String>) = unused<Unit>("deleteFolderBooks")
+    override suspend fun releaseFolderMembers(ids: List<String>) = unused<Unit>("releaseFolderMembers")
+    override suspend fun deleteFolderRows(ids: List<String>) = unused<Unit>("deleteFolderRows")
 
     private fun <T> unused(name: String): T {
         throw UnsupportedOperationException("$name not implemented in FakeBookGroupDao")

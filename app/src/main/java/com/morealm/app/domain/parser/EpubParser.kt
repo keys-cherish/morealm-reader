@@ -668,6 +668,18 @@ object EpubParser {
         target
     }
 
+    /** 限于当前书 manifest 中的音频，不将书内链接作为网络或本地文件地址打开。 */
+    internal fun audioEntry(context: Context, uri: Uri, href: String): String? =
+        EpubCoreBridge.withCoreBook(context, uri) { book ->
+            val item = book.opfPackage.manifest.firstOrNull {
+                it.mediaType.startsWith("audio/") &&
+                    (it.href == href || Uri.decode(it.href) == href)
+            } ?: return@withCoreBook null
+            val base = book.opfPath.substringBeforeLast('/', "")
+            val name = Uri.decode(item.href).removePrefix("/")
+            if (base.isEmpty() || item.href.startsWith('/')) name else "$base/$name"
+        }
+
     /** 按 href 读资源原字节。失败返回 null。供 [EpubComicResourceLoader.readBytes] 使用。 */
     fun readResourceBytes(context: Context, uri: Uri, href: String): ByteArray? {
         return EpubCoreBridge.withCoreBook(context, uri) { book ->
@@ -1045,8 +1057,7 @@ object EpubParser {
 
     /**
      * 从 epub-core [com.morealm.epub.EpubBook] 拿章节图片字节、压缩落盘到
-     * `epub_images/{uri.hash}/{src.replace('/','_')}` cache（与老
-     * [extractImageFromBook] 同 cache key 规则，复用历史 cache）。
+     * `epub_images/{uri.hash}/v2`。旧缓存可能已经被转为不透明 JPEG。
      *
      * 不处理 cover sentinel — cover 经 [extractCoverFromCoreBook] 单独路径。
      */
@@ -1057,7 +1068,7 @@ object EpubParser {
         book: com.morealm.epub.EpubBook,
     ): File? {
         val normalized = imagePath.replace('\\', '/')
-        val cacheDir = File(context.cacheDir, "epub_images/${epubUri.hashCode()}")
+        val cacheDir = File(context.cacheDir, "epub_images/${epubUri.hashCode()}/v2")
         val cachedFile = File(cacheDir, normalized.replace('/', '_'))
         if (cachedFile.exists()) {
             AppLog.debug("EpubParser", "extractImg cache-hit $normalized")
@@ -1083,7 +1094,7 @@ object EpubParser {
     /**
      * 从 epub-core [com.morealm.epub.EpubBook] 拿 cover 字节
      * （[com.morealm.epub.Metadata.coverHref] → [com.morealm.epub.EpubBook.resourceByZipName]），
-     * 压缩落盘到 `epub_images/{uri.hash}/cover_{zipPath.replace('/','_')}`。
+     * 压缩落盘到 `epub_images/{uri.hash}/v2/cover_{zipPath.replace('/','_')}`。
      *
      * 不和普通 img cache 冲突：filename 前缀 `cover_` 隔离。
      */
@@ -1097,7 +1108,7 @@ object EpubParser {
             AppLog.warn("EpubParser", "extractCover metadata.coverHref is null")
             return null
         }
-        val cacheDir = File(context.cacheDir, "epub_images/${epubUri.hashCode()}")
+        val cacheDir = File(context.cacheDir, "epub_images/${epubUri.hashCode()}/v2")
         val cachedFile = File(cacheDir, "cover_${coverHref.replace('/', '_')}")
         if (cachedFile.exists()) {
             AppLog.debug("EpubParser", "extractCover cache-hit $coverHref")
@@ -1145,7 +1156,7 @@ object EpubParser {
     private const val SMALL_IMAGE_BYTES_SKIP = 768 * 1024
 
     /**
-     * 把图片字节缓存到磁盘。原图宽度 > [MAX_IMAGE_WIDTH] 时走"解码 → 下采样 → JPEG 重压"路径；
+     * 把图片字节缓存到磁盘。原图宽度 > [MAX_IMAGE_WIDTH] 时走"解码 → 下采样 → 按透明度重压"路径；
      * 否则原字节直写。
      *
      * 失败兜底（如非位图格式 / 解码异常）：写原字节，不破坏既有功能。
@@ -1201,11 +1212,16 @@ object EpubParser {
                 if (scaled !== bmp) bmp.recycle()
                 scaled
             } else bmp
-            FileOutputStream(target).use { out ->
-                finalBmp.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)
+            // 章节装饰的透明区域必须透出当前阅读背景，转 JPEG 会出现黑色矩形。
+            val format = if (finalBmp.hasAlpha()) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG
+            try {
+                FileOutputStream(target).use { out ->
+                    check(finalBmp.compress(format, JPEG_QUALITY, out)) { "图片编码失败" }
+                }
+            } finally {
+                finalBmp.recycle()
             }
             val outSize = target.length()
-            finalBmp.recycle()
             AppLog.debug("EpubParser",
                 "img compressed ${target.name} ${origWidth}x${origHeight} sample=$sample " +
                     "${srcSize}B->${outSize}B in ${System.currentTimeMillis()-t0}ms")

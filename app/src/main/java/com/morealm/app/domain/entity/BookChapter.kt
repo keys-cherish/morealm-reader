@@ -1,9 +1,12 @@
 package com.morealm.app.domain.entity
 
 import androidx.room.Entity
+import androidx.room.Ignore
 import androidx.room.Index
 import androidx.room.PrimaryKey
+import com.morealm.app.domain.analyzeRule.RuleDataInterface
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
 
 @Serializable
 @Entity(
@@ -14,14 +17,72 @@ data class BookChapter(
     @PrimaryKey val id: String,
     val bookId: String,
     val index: Int,
-    val title: String,
+    var title: String,
     val url: String = "",
     val nextUrl: String? = null,
     val startPosition: Long = 0L,
     val endPosition: Long = 0L,
     val isVolume: Boolean = false,
-    val variable: String? = null,
-)
+    var variable: String? = null,
+) : RuleDataInterface {
+
+    @delegate:Ignore
+    @get:Ignore
+    @kotlinx.serialization.Transient
+    override val variableMap: HashMap<String, String> by lazy {
+        variable?.let {
+            runCatching { Json.decodeFromString<HashMap<String, String>>(it) }.getOrNull()
+        } ?: HashMap()
+    }
+
+    /**
+     * Runtime-only URL of the containing web book. `bookId` is the Room
+     * relationship key and can remain the old logical id after a source change;
+     * source JS must see the current `Book.bookUrl` instead.
+     */
+    @field:Ignore
+    @get:Ignore
+    @kotlinx.serialization.Transient
+    var ruleBookUrl: String? = null
+
+    /** Compatibility alias used by Legado chapter rules. */
+    @get:Ignore
+    @kotlinx.serialization.Transient
+    val bookUrl: String
+        get() = ruleBookUrl?.takeIf { it.isNotBlank() } ?: bookId
+
+    internal fun bindRuleBookUrl(bookUrl: String?) {
+        ruleBookUrl = bookUrl?.takeIf { it.isNotBlank() }
+    }
+
+    override fun putBigVariable(key: String, value: String?) {
+        if (value == null) variableMap.remove(key) else variableMap[key] = value
+    }
+
+    override fun getBigVariable(key: String): String? = null
+
+    override fun putVariable(key: String, value: String?): Boolean {
+        super.putVariable(key, value)
+        // Preserve non-JSON legacy chapter payloads (for example a reader error
+        // message) when a shared rule bridge happens to touch this chapter.
+        if (canPersistRuleVariables()) {
+            variable = if (variableMap.isEmpty()) null else {
+                Json.encodeToString(
+                    kotlinx.serialization.serializer<HashMap<String, String>>(),
+                    variableMap,
+                )
+            }
+        }
+        return true
+    }
+
+    private fun canPersistRuleVariables(): Boolean {
+        val raw = variable?.trim().orEmpty()
+        return raw.isEmpty() || runCatching {
+            Json.parseToJsonElement(raw) is kotlinx.serialization.json.JsonObject
+        }.getOrDefault(false)
+    }
+}
 
 /**
  * 「无目录 TXT」自动分节标题的格式 —— 由

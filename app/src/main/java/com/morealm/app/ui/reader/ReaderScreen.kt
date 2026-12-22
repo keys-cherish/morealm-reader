@@ -64,6 +64,7 @@ import com.morealm.app.domain.entity.BuiltinThemes
 import com.morealm.app.ui.theme.LocalMoRealmColors
 import com.morealm.app.ui.theme.toComposeColor
 import com.morealm.app.presentation.reader.ReaderViewModel
+import com.morealm.app.presentation.reader.resolveReaderHostRestoreTarget
 import com.morealm.app.domain.reader.scroll.ScrollChapterContent
 import com.morealm.app.domain.storage.ImageSaver
 import com.morealm.app.presentation.reader.PageTurnMode
@@ -158,6 +159,7 @@ fun ReaderScreen(
     val visiblePage by viewModel.visiblePage.collectAsStateWithLifecycle()
     val nextPreloadedChapter by viewModel.nextPreloadedChapter.collectAsStateWithLifecycle()
     val prevPreloadedChapter by viewModel.prevPreloadedChapter.collectAsStateWithLifecycle()
+
     // Phase 2 MD3 同步腾挪源 — 由 ChapterController.commitChapterShiftNext/Prev 在主线程
     // 当帧重写。CanvasRenderer 的 syncPrev/NextTextChapter prop 优先于 prelayoutCache 派生。
     val syncPrevTextChapterValue by viewModel.chapter.prevTextChapter.collectAsStateWithLifecycle()
@@ -184,15 +186,23 @@ fun ReaderScreen(
     // "vertical_rl" 或 "vertical_lr" 都走竖排独立路径；区分 RL/LR 由 VerticalReaderView
     // 内部把 readingDirectionStr 传给 ChapterProvider.layoutChapter 决定列方向。
     val isVerticalReading = readingDirectionStr == "vertical_rl" || readingDirectionStr == "vertical_lr"
-    // EPUB 始终消费文件自身的 XHTML/CSS 结构；不按书名、章名或文件名做特例判断。
-    // 当前竖排引擎只接收扁平字符串，无法表达 float、table、border 与嵌入字体，因此
-    // EPUB 优先进入结构化排版链，TXT/网络正文仍严格服从用户的竖排偏好。
+    // EPUB 横排消费结构化 Canvas 布局，竖排保留原 XHTML/CSS 交给系统排版器。
+    // 两条路径都遵守用户方向，不再为了保留富内容而绕过竖排设置。
     val useStructuredEpubLayout = book?.format == com.morealm.app.domain.entity.BookFormat.EPUB &&
         !book?.localPath.isNullOrEmpty()
+    LaunchedEffect(isVerticalReading) {
+        if (isVerticalReading && !useStructuredEpubLayout) viewModel.prepareVerticalChapter()
+    }
     val fontFamily by viewModel.settings.fontFamily.collectAsStateWithLifecycle()
     val fontSize by viewModel.settings.fontSize.collectAsStateWithLifecycle()
     val lineHeight by viewModel.settings.lineHeight.collectAsStateWithLifecycle()
     val scrollProgress by viewModel.scrollProgress.collectAsStateWithLifecycle()
+    // 导航返回或切换渲染宿主时只捕获一次实时游标，避免重放最初打开书时的坐标。
+    // 正常翻页不更新这份请求；新的目录/书签 token 则立即取代它。
+    val resumedHostTarget = remember(viewModel, pageTurnMode, isVerticalReading) {
+        viewModel.captureHostRestoreTarget()
+    }
+    val hostRestoreTarget = resolveReaderHostRestoreTarget(renderedChapter, resumedHostTarget)
     val linkedBooks by viewModel.linkedBooks.collectAsStateWithLifecycle()
     val nextBookPrompt by viewModel.nextBookPrompt.collectAsStateWithLifecycle()
     val navigateDirection by viewModel.navigateDirection.collectAsStateWithLifecycle()
@@ -216,7 +226,8 @@ fun ReaderScreen(
     val tapLeftAction by viewModel.settings.tapLeftAction.collectAsStateWithLifecycle()
     val paragraphSpacing by viewModel.settings.paragraphSpacing.collectAsStateWithLifecycle()
     val firstLineIndent by viewModel.settings.firstLineIndent.collectAsStateWithLifecycle()
-    val marginHorizontal by viewModel.settings.marginHorizontal.collectAsStateWithLifecycle()
+    val marginLeft by viewModel.settings.marginLeft.collectAsStateWithLifecycle()
+    val marginRight by viewModel.settings.marginRight.collectAsStateWithLifecycle()
     val marginTopVal by viewModel.settings.marginTop.collectAsStateWithLifecycle()
     val marginBottomVal by viewModel.settings.marginBottom.collectAsStateWithLifecycle()
     // 设计：边距 slider **松手才生效**——CanvasRenderer 的 reflow 是 onCompleted
@@ -438,40 +449,9 @@ fun ReaderScreen(
         },
     )
 
-    // ── 脚注气泡 / 目录超链接 ──
-    // tap 命中书内 `<a href>`（排版层 LinkRange 反查）后分流：
-    //  http(s) → 外部浏览器；
-    //  命中章节/navPoint → 直接跳章（目录页超链接，章头语义走 loadChapter）；
-    //  书内 fragment → 异步取目标纯文本 → 底部气泡展示；
-    //  提取失败 → 退回整章跳转（锚在章内的粗定位），再不行 toast。
     var footnotePopupText by remember { mutableStateOf<String?>(null) }
-    fun handleReaderLinkTap(href: String) {
-        if (href.startsWith("http://", ignoreCase = true) ||
-            href.startsWith("https://", ignoreCase = true)
-        ) {
-            runCatching {
-                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(href)))
-            }.onFailure { centerToast.show("无法打开链接") }
-            return
-        }
-        // 无 fragment 的整章链接 / 精确 navPoint 链接 = 目录超链接 → 跳章
-        viewModel.chapter.resolveEpubLinkChapterIndex(href)?.let { idx ->
-            viewModel.loadChapter(idx)
-            return
-        }
-        screenScope.launch {
-            val text = viewModel.chapter.resolveEpubLinkText(href)
-            if (text != null) {
-                footnotePopupText = text
-                return@launch
-            }
-            val fallbackIdx = viewModel.chapter.resolveEpubLinkChapterIndex(href, fallbackToFile = true)
-            if (fallbackIdx != null) {
-                viewModel.loadChapter(fallbackIdx)
-            } else {
-                centerToast.show("未找到链接目标")
-            }
-        }
+    val handleReaderLinkTap = rememberReaderLinkHandler(viewModel, book?.localPath, centerToast) {
+        footnotePopupText = it
     }
 
     /**
@@ -538,14 +518,17 @@ fun ReaderScreen(
                 "chapterList=$showChapterList tts=$showTtsPanel settings=$showSettings " +
                 "image=${viewingImageSrc != null} autoPage=$autoPageInterval controls=$showControls",
         )
+        val hasVisiblePanel = readerMenuOpen || showFullSearch || showBookmarks || showChapterList || showTtsPanel || showSettings
+        // 隐藏的工具栏编辑态不能抢先吞掉可见面板的返回；关闭面板时一并结束残留编辑。
+        if (hasVisiblePanel && toolbarEditing) toolBarViewModel.exitEditMode()
         when {
-            toolbarEditing -> toolBarViewModel.exitEditMode()
             readerMenuOpen -> readerMenuOpen = false
             showFullSearch -> showFullSearch = false
             showBookmarks -> showBookmarks = false
             showChapterList -> showChapterList = false
             showTtsPanel -> viewModel.hideTtsPanel()
             showSettings -> viewModel.hideSettingsPanel()
+            toolbarEditing -> toolBarViewModel.exitEditMode()
             imageActionTarget != null -> imageActionTarget = null
             viewingImageSrc != null -> viewModel.dismissImageViewer()
             autoPageInterval > 0 -> viewModel.stopAutoPage()
@@ -638,10 +621,10 @@ fun ReaderScreen(
                 if (isHeadsetKey && !headsetButtonPage) return@onKeyEvent false
 
                 // 阅读菜单/设置面板/TTS 面板等显示时，把音量键还给系统（让用户能调音量）。
-                // 媒体/方向键不让系统抢，因为蓝牙翻页器即便菜单弹出也希望继续翻。
+                // 面板存在时不处理任何翻页键；方向键仍可交给面板的焦点导航。
                 val anyMenuOpen = readerMenuOpen || showControls || showSettings || showTtsPanel ||
                     showChapterList || showBookmarks || showFullSearch
-                if (anyMenuOpen && isVolumeKey) return@onKeyEvent false
+                if (anyMenuOpen) return@onKeyEvent false
 
                 if (nativeEvent.action != KeyEvent.ACTION_DOWN) return@onKeyEvent false
                 val repeatCount = nativeEvent.repeatCount
@@ -756,6 +739,18 @@ fun ReaderScreen(
                     if (isNight) readerBgImageNight else readerBgImageDay
                 }
         }
+        val readerInfo = ScrollCanvasInfoBarConfig(
+            chaptersSize = chapters.size,
+            textColor = readerFg,
+            backgroundColor = readerBg,
+            hasBgImage = readerBgImage.isNotBlank(),
+            paddingHorizontal = minOf(marginLeft, marginRight),
+            showChapterName = showChapterNameSetting,
+            showTimeBattery = showTimeBatterySetting,
+            headerLeft = hdrLeft, headerCenter = hdrCenter, headerRight = hdrRight,
+            footerLeft = ftrLeft, footerCenter = ftrCenter, footerRight = ftrRight,
+            showStatusBar = showStatusBar,
+        )
         val themeCss = activeTheme?.customCss.orEmpty()
         val currentStyle = activeStyle
         val effectiveReaderStyle = remember(currentStyle, themeCss) {
@@ -793,7 +788,40 @@ fun ReaderScreen(
 
         // Keep the last real reader surface on screen. During initial loading, avoid rendering
         // a synthetic 1/1 empty chapter that shows up as a visible white/loading flicker in LDPlayer.
-        if (displayContent.isNotBlank() && isVerticalReading && !useStructuredEpubLayout) {
+        val verticalBook = book?.takeIf { useStructuredEpubLayout && isVerticalReading }
+        val verticalChapter = chapters.getOrNull(hostRestoreTarget.chapterIndex)
+        if (verticalBook != null && verticalChapter != null && hasReaderTarget) {
+            com.morealm.app.ui.reader.vertical.EpubVerticalReaderView(
+                book = verticalBook, chapter = verticalChapter,
+                style = (effectiveReaderStyle ?: ReaderStyle(id = "vertical-default")).copy(
+                    textSize = readerFontSize.toInt(), lineHeight = readerLineHeight,
+                    paddingLeft = marginLeft, paddingRight = marginRight,
+                    paddingTop = marginTopVal, paddingBottom = marginBottomVal),
+                direction = readingDirectionStr, foreground = readerFg, background = readerBg,
+                backgroundImage = readerBgImage, customFont = customFontUri,
+                info = readerInfo,
+                target = hostRestoreTarget, contentVersion = renderedChapter.contentVersion,
+                mode = if (pageTurnMode == PageTurnMode.SCROLL) com.morealm.app.ui.reader.page.animation.PageAnimType.SCROLL else pageAnim.toPageAnimType(),
+                enabled = !showControls && !readerMenuOpen && !showSettings && !showTtsPanel &&
+                    !showChapterList && !showBookmarks && !showFullSearch,
+                overrideTypography = epubTypographyOverride, hideImages = epubHideImages,
+                blockedImages = blockedImageSrcs,
+                traditional = viewModel.settings.chineseConvertMode.value == 1,
+                startFromLastPage = renderedChapter.startFromLastPage,
+                transformText = viewModel.chapter::transformStructuredText,
+                onProgress = { position, percent, snippet ->
+                    viewModel.chapter.setCurrentChapterIndexFromScroll(verticalChapter.index)
+                    viewModel.updateScrollProgress(percent)
+                    viewModel.onVisibleChapterPositionChanged(verticalChapter.index, position, snippet)
+                },
+                onRestored = { viewModel.onHostProgressRestored(hostRestoreTarget.token) },
+                onMenu = { if (toolbarEditing) toolBarViewModel.exitEditMode() else viewModel.toggleControls() },
+                onNext = { viewModel.nextChapter() }, onPrevious = { viewModel.prevChapter() },
+                onLink = handleReaderLinkTap, onImage = viewModel::onImageClick,
+                onImageLongPress = { src, anchor -> imageActionTarget = ImageActionTarget(src, anchor, null) },
+                pageTurnCommand = pageTurnCommand, onCommandConsumed = { pageTurnCommand = null },
+            )
+        } else if (displayContent.isNotBlank() && isVerticalReading && !useStructuredEpubLayout) {
             // ── 竖排版独立路径 ──
             // 完全跳过 CanvasRenderer / 6 个翻页动画机制，走独立的 VerticalReaderView。
             // 该组件内部用 HorizontalPager(reverseLayout=true) 自管翻页，drawer 走
@@ -815,14 +843,27 @@ fun ReaderScreen(
                 lineHeight = readerLineHeight,
                 letterSpacing = effectiveReaderStyle?.letterSpacing ?: 0f,
                 typeface = readerTypeface,
-                paddingLeft = marginHorizontal,
-                paddingRight = marginHorizontal,
+                paddingLeft = marginLeft,
+                paddingRight = marginRight,
                 paddingTop = marginTopVal,
                 paddingBottom = marginBottomVal,
-                initialChapterPosition = renderedChapter.initialChapterPosition,
+                initialChapterPosition = hostRestoreTarget.chapterPosition,
                 restoreToken = renderedChapter.restoreToken,
-                pageAnimType = pageAnim.toPageAnimType(),
-                onProgressRestored = { viewModel.clearNavigateDirection() },
+                initialProgress = hostRestoreTarget.chapterProgress,
+                startFromLastPage = renderedChapter.startFromLastPage,
+                paragraphIndent = effectiveReaderStyle?.paragraphIndent ?: "　".repeat(firstLineIndent),
+                paragraphSpacing = paragraphSpacing,
+                titleMode = effectiveReaderStyle?.titleMode ?: 0,
+                titleTopSpacing = effectiveReaderStyle?.titleTopSpacing ?: 0,
+                titleBottomSpacing = effectiveReaderStyle?.titleBottomSpacing ?: 0,
+                pageAnimType = if (pageTurnMode == PageTurnMode.SCROLL) com.morealm.app.ui.reader.page.animation.PageAnimType.SCROLL else pageAnim.toPageAnimType(),
+                gesturesEnabled = !showControls && !readerMenuOpen && !showSettings && !showTtsPanel &&
+                    !showChapterList && !showBookmarks && !showFullSearch,
+                pageTurnCommand = pageTurnCommand,
+                onPageTurnCommandConsumed = { pageTurnCommand = null },
+                onImageTap = viewModel::onImageClick,
+                infoBar = readerInfo,
+                onProgressRestored = { viewModel.onHostProgressRestored(hostRestoreTarget.token) },
                 onTapCenter = {
                     if (toolbarEditing) {
                         toolBarViewModel.exitEditMode()
@@ -851,7 +892,8 @@ fun ReaderScreen(
             val configuration = LocalConfiguration.current
             val viewWidthPx = with(density) { configuration.screenWidthDp.dp.toPx().toInt() }
             val viewHeightPx = with(density) { configuration.screenHeightDp.dp.toPx().toInt() }
-            val paddingHPx = with(density) { marginHorizontal.dp.toPx().toInt() }
+            val paddingLeftPx = with(density) { marginLeft.dp.toPx().toInt() }
+            val paddingRightPx = with(density) { marginRight.dp.toPx().toInt() }
             val paddingTopPx = with(density) { marginTopVal.dp.toPx().toInt() }
             val paddingBottomPx = with(density) { marginBottomVal.dp.toPx().toInt() }
             val fontSizePx = with(density) { readerFontSize.sp.toPx().toInt() }
@@ -867,13 +909,13 @@ fun ReaderScreen(
                     // 修复用户反馈：V2 直接调 loadWebChapterContent 让本地 EPUB 拿不到内容。
                     // **D1.b**：传 visibleWidth (viewWidth - paddingH*2) 让 EPUB % margin 解析按
                     // 真实可排版宽算（某 EPUB `table.vol-title { margin: 20% 0 0 auto }`）。
-                    val cbwPx = (viewWidthPx - paddingHPx * 2).coerceAtLeast(0)
+                    val cbwPx = (viewWidthPx - paddingLeftPx - paddingRightPx).coerceAtLeast(0)
                     viewModel.chapter.fetchAndPrepareScrollChapter(idx, cbwPx)
                 },
                 viewWidth = viewWidthPx,
                 viewHeight = viewHeightPx,
-                paddingLeft = paddingHPx,
-                paddingRight = paddingHPx,
+                paddingLeft = paddingLeftPx,
+                paddingRight = paddingRightPx,
                 paddingTop = paddingTopPx,
                 paddingBottom = paddingBottomPx,
                 fontSize = fontSizePx,
@@ -912,11 +954,12 @@ fun ReaderScreen(
                 // renderedChapter.restoreToken 由 ReaderChapterController.loadChapter / seekProgressInPlace
                 // 每次 nanoTime 换新值。initialProgress 用于「Slider 拖动 in-place seek」路径
                 // （cp == 0 时按章内 progress 算 pixelOffset）。
-                initialChapterPosition = renderedChapter.initialChapterPosition,
-                initialProgress = renderedChapter.initialProgress,
-                initialAnchorSnippet = renderedChapter.initialAnchorSnippet,
-                restoreToken = renderedChapter.restoreToken,
-                onProgressRestored = { viewModel.clearNavigateDirection() },
+                initialChapterPosition = hostRestoreTarget.chapterPosition,
+                initialProgress = hostRestoreTarget.chapterProgress,
+                initialAnchorSnippet = hostRestoreTarget.anchorSnippet,
+                restoreToken = hostRestoreTarget.token,
+                restoreChapterIndex = hostRestoreTarget.chapterIndex,
+                onProgressRestored = { viewModel.onHostProgressRestored(hostRestoreTarget.token) },
                 bgImageUri = readerBgImage,
                 bgColorArgb = readerBg.toArgb(),
                 // TTS auto-follow（与 V1 LazyScrollRenderer 等价路径）：
@@ -1018,21 +1061,7 @@ fun ReaderScreen(
                     )
                 },
                 selectionMenuConfig = selectionMenuConfig,
-                infoBar = ScrollCanvasInfoBarConfig(
-                    chaptersSize = chapters.size,
-                    textColor = readerFg,
-                    backgroundColor = readerBg,
-                    hasBgImage = readerBgImage.isNotBlank(),
-                    paddingHorizontal = marginHorizontal,
-                    showChapterName = showChapterNameSetting,
-                    showTimeBattery = showTimeBatterySetting,
-                    headerLeft = hdrLeft,
-                    headerCenter = hdrCenter,
-                    headerRight = hdrRight,
-                    footerLeft = ftrLeft,
-                    footerCenter = ftrCenter,
-                    footerRight = ftrRight,
-                ),
+                infoBar = readerInfo,
                 // v1.5 page-level 重构遗留桥梁缺失修复：SCROLL 模式之前由 Reader.kt:1385 SCROLL
                 // 早退直接吞掉音量键，新引擎走 Host 内 LaunchedEffect 桥到 pageFactory.moveToNext/Prev 瞬切。
                 pageTurnCommand = pageTurnCommand,
@@ -1052,7 +1081,8 @@ fun ReaderScreen(
             val configuration = LocalConfiguration.current
             val viewWidthPx = with(density) { configuration.screenWidthDp.dp.toPx().toInt() }
             val viewHeightPx = with(density) { configuration.screenHeightDp.dp.toPx().toInt() }
-            val paddingHPx = with(density) { marginHorizontal.dp.toPx().toInt() }
+            val paddingLeftPx = with(density) { marginLeft.dp.toPx().toInt() }
+            val paddingRightPx = with(density) { marginRight.dp.toPx().toInt() }
             val paddingTopPx = with(density) { marginTopVal.dp.toPx().toInt() }
             val paddingBottomPx = with(density) { marginBottomVal.dp.toPx().toInt() }
             val fontSizePx = with(density) { readerFontSize.sp.toPx().toInt() }
@@ -1073,13 +1103,13 @@ fun ReaderScreen(
                 loadChapterContent = loadFn@{ idx ->
                     val chap = chapters.getOrNull(idx) ?: return@loadFn null
                     // **D1.b**：见 ScrollCanvasReaderHost 同位注释
-                    val cbwPx = (viewWidthPx - paddingHPx * 2).coerceAtLeast(0)
+                    val cbwPx = (viewWidthPx - paddingLeftPx - paddingRightPx).coerceAtLeast(0)
                     viewModel.chapter.fetchAndPrepareScrollChapter(idx, cbwPx)
                 },
                 viewWidth = viewWidthPx,
                 viewHeight = viewHeightPx,
-                paddingLeft = paddingHPx,
-                paddingRight = paddingHPx,
+                paddingLeft = paddingLeftPx,
+                paddingRight = paddingRightPx,
                 paddingTop = paddingTopPx,
                 paddingBottom = paddingBottomPx,
                 fontSize = fontSizePx,
@@ -1110,11 +1140,12 @@ fun ReaderScreen(
                 },
                 bgColorArgb = readerBg.toArgb(),
                 bgImageUri = readerBgImage,
-                restoreToken = renderedChapter.restoreToken,
-                initialChapterPosition = renderedChapter.initialChapterPosition,
-                initialProgress = renderedChapter.initialProgress,
-                initialAnchorSnippet = renderedChapter.initialAnchorSnippet,
-                onProgressRestored = { viewModel.clearNavigateDirection() },
+                restoreToken = hostRestoreTarget.token,
+                restoreChapterIndex = hostRestoreTarget.chapterIndex,
+                initialChapterPosition = hostRestoreTarget.chapterPosition,
+                initialProgress = hostRestoreTarget.chapterProgress,
+                initialAnchorSnippet = hostRestoreTarget.anchorSnippet,
+                onProgressRestored = { viewModel.onHostProgressRestored(hostRestoreTarget.token) },
                 // progress 与 cp 锚点在 Host 内同帧发出（详 PageLevelReaderHost 锚点 flow 注释）；
                 // 持久化频控由 ReaderProgressController 的 snapshot debounce 统一负责。
                 onChapterProgressLive = { _, prog -> viewModel.updateScrollProgress(prog) },
@@ -1196,25 +1227,12 @@ fun ReaderScreen(
                 ttsChapterPosition = viewModel.tts.ttsChapterPosition
                     .collectAsStateWithLifecycle(initialValue = -1).value,
                 bookmarks = viewModel.bookmarks.collectAsStateWithLifecycle().value,
-                infoBar = ScrollCanvasInfoBarConfig(
-                    chaptersSize = chapters.size,
-                    textColor = readerFg,
-                    backgroundColor = readerBg,
-                    hasBgImage = readerBgImage.isNotBlank(),
-                    paddingHorizontal = marginHorizontal,
-                    showChapterName = showChapterNameSetting,
-                    showTimeBattery = showTimeBatterySetting,
-                    headerLeft = hdrLeft,
-                    headerCenter = hdrCenter,
-                    headerRight = hdrRight,
-                    footerLeft = ftrLeft,
-                    footerCenter = ftrCenter,
-                    footerRight = ftrRight,
-                ),
+                infoBar = readerInfo,
                 onChapterIndexChange = { newIdx ->
                     viewModel.chapter.setCurrentChapterIndexFromScroll(newIdx)
                 },
-                gesturesEnabled = !showControls && !readerMenuOpen,
+                gesturesEnabled = !showControls && !readerMenuOpen && !showSettings && !showTtsPanel &&
+                    !showChapterList && !showBookmarks && !showFullSearch,
                 onTapCenter = {
                     if (toolbarEditing) toolBarViewModel.exitEditMode()
                     else viewModel.toggleControls()
@@ -1261,7 +1279,9 @@ fun ReaderScreen(
                 fontSize = readerFontSize,
                 lineHeight = readerLineHeight,
                 typeface = readerTypeface,
-                paddingHorizontal = marginHorizontal,
+                paddingHorizontal = minOf(marginLeft, marginRight),
+                paddingLeft = marginLeft,
+                paddingRight = marginRight,
                 paddingVertical = marginTopVal, // legacy fallback；下面 paddingTop/Bottom 优先
                 paddingTop = marginTopVal,
                 paddingBottom = marginBottomVal,
@@ -1491,10 +1511,7 @@ fun ReaderScreen(
                     replaceDialogText = ""
                 },
                 onMenuVisibilityChanged = { readerMenuOpen = it },
-                onSettings = {
-                    viewModel.hideControls()
-                    viewModel.toggleSettingsPanel()
-                },
+
             )
         }
 
@@ -1521,6 +1538,11 @@ fun ReaderScreen(
                 onBack = ::exitReader,
                 onPrevChapter = { viewModel.prevChapter(toLast = false) },  // 按钮 PREV → 章头（显式覆盖 default）
                 onNextChapter = viewModel::nextChapter,
+                onSettings = {
+                    toolBarViewModel.exitEditMode()
+                    viewModel.hideControls()
+                    viewModel.toggleSettingsPanel()
+                },
                 onTts = {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                         if (ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS)
@@ -1531,10 +1553,7 @@ fun ReaderScreen(
                     viewModel.hideControls()
                     viewModel.toggleTtsPanel()
                 },
-                onSettings = {
-                    viewModel.hideControls()
-                    viewModel.toggleSettingsPanel()
-                },
+
                 onChapterSelect = {
                     viewModel.hideControls()
                     showChapterList = true
@@ -1758,6 +1777,8 @@ fun ReaderScreen(
                 onParagraphSpacingChange = viewModel.settings::setParagraphSpacing,
                 firstLineIndent = firstLineIndent,
                 onFirstLineIndentChange = viewModel.settings::setFirstLineIndent,
+                readingDirection = readingDirectionStr,
+                onReadingDirectionChange = viewModel.settings::setReadingDirection,
                 epubHideImages = epubHideImages,
                 onEpubHideImagesChange = viewModel.settings::setEpubHideImages,
                 epubTypographyOverride = epubTypographyOverride,
@@ -1767,10 +1788,10 @@ fun ReaderScreen(
                     viewModel.clearBlockedImages()
                     centerToast.show("已恢复被屏蔽的图片")
                 },
-                marginHorizontal = marginHorizontal,
-                onMarginHorizontalCommit = { v ->
-                    viewModel.settings.setMarginHorizontal(v)
-                },
+                marginLeft = marginLeft,
+                marginRight = marginRight,
+                onMarginLeftCommit = viewModel.settings::setMarginLeft,
+                onMarginRightCommit = viewModel.settings::setMarginRight,
                 marginTop = marginTopVal,
                 onMarginTopCommit = { v ->
                     viewModel.settings.setMarginTop(v)

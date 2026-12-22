@@ -29,4 +29,9 @@ class ShelfGroupRepository @Inject constructor(
 
     suspend fun removeBooks(groupId: String, bookIds: List<String>) =
         dao.removeBooks(groupId, bookIds)
+
+    suspend fun moveBooks(groupId: String, bookIds: List<String>, folderId: String?) =
+        dao.moveBooks(groupId, bookIds, folderId)
+
+    suspend fun restoreRelations(entries: List<ShelfGroupBook>) = dao.restoreRelations(entries)
 }

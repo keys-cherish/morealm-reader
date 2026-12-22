@@ -2,7 +2,11 @@ package com.morealm.app.domain.webbook
 
 import com.morealm.app.domain.db.CacheDao
 import com.morealm.app.domain.entity.Cache
+import com.morealm.app.domain.entity.Book
+import com.morealm.app.domain.entity.BookChapter
 import com.morealm.app.domain.entity.BookSource
+import com.morealm.app.domain.entity.SearchBook
+import com.morealm.app.domain.analyzeRule.RuleDataInterface
 import com.morealm.app.core.log.AppLog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -99,6 +103,7 @@ object CacheBook {
         chapters: List<ChapterResult>,
         currentIndex: Int,
         preloadCount: Int = 3,
+        book: RuleDataInterface? = null,
     ) = withContext(Dispatchers.IO) {
         val sourceUrl = bookSource.bookSourceUrl
         val start = (currentIndex - preloadCount).coerceAtLeast(0)
@@ -108,7 +113,13 @@ object CacheBook {
             val ch = chapters[i]
             if (isCached(sourceUrl, ch.url)) continue
             try {
-                val content = WebBook.getContentAwait(bookSource, ch.url, chapters.getOrNull(i + 1)?.url)
+                val content = WebBook.getContentAwait(
+                    bookSource,
+                    ch.url,
+                    chapters.getOrNull(i + 1)?.url,
+                    book = book,
+                    chapter = book?.let { toChapter(it, ch, i, chapters.getOrNull(i + 1)?.url) },
+                )
                 if (content.isNotBlank()) {
                     putContent(sourceUrl, ch.url, content)
                     AppLog.debug("CacheBook", "Preloaded chapter $i: ${ch.title}")
@@ -130,6 +141,7 @@ object CacheBook {
         bookSource: BookSource,
         chapters: List<ChapterResult>,
         onProgress: (current: Int, total: Int) -> Unit = { _, _ -> },
+        book: RuleDataInterface? = null,
     ): Int = withContext(Dispatchers.IO) {
         val sourceUrl = bookSource.bookSourceUrl
         var cached = 0
@@ -140,16 +152,47 @@ object CacheBook {
                 continue
             }
             try {
-                val content = WebBook.getContentAwait(bookSource, ch.url, chapters.getOrNull(i + 1)?.url)
+                val content = WebBook.getContentAwait(
+                    bookSource,
+                    ch.url,
+                    chapters.getOrNull(i + 1)?.url,
+                    book = book,
+                    chapter = book?.let { toChapter(it, ch, i, chapters.getOrNull(i + 1)?.url) },
+                )
                 if (content.isNotBlank()) {
                     putContent(sourceUrl, ch.url, content)
                     cached++
                 }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
                 AppLog.warn("CacheBook", "Download chapter $i failed: ${e.message}")
             }
             onProgress(i + 1, chapters.size)
         }
         cached
+    }
+
+    private fun toChapter(
+        book: RuleDataInterface,
+        result: ChapterResult,
+        index: Int,
+        nextUrl: String?,
+    ): BookChapter {
+        val bookId = when (book) {
+            is Book -> book.id
+            is SearchBook -> book.bookUrl
+            else -> result.url
+        }
+        return BookChapter(
+            id = "$bookId#$index",
+            bookId = bookId,
+            index = index,
+            title = result.title,
+            url = result.url,
+            nextUrl = nextUrl,
+            isVolume = result.isVolume,
+            variable = result.variable,
+        )
     }
 }

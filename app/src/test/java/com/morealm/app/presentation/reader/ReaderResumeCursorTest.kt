@@ -7,6 +7,71 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class ReaderResumeCursorTest {
+    @Test
+    fun `宿主重建使用当前页而不是已消费的打开位置`() {
+        val opened = RenderedReaderChapter(index = 0, restoreToken = 42L)
+        val resumed = captureReaderHostRestoreTarget(
+            opened, 42L,
+            VisibleReaderPage(chapterIndex = 0, chapterPosition = 1056, anchorSnippet = "当前页正文"),
+            26,
+        )
+        val target = resolveReaderHostRestoreTarget(opened, resumed)
+        assertEquals(0, target.chapterIndex)
+        assertEquals(1056, target.chapterPosition)
+        assertEquals(26, target.chapterProgress)
+        assertEquals("当前页正文", target.anchorSnippet)
+    }
+
+    @Test
+    fun `跨章后重建整份采用可见章的游标`() {
+        val opened = RenderedReaderChapter(index = 0, initialChapterPosition = 800, restoreToken = 42L)
+        val resumed = captureReaderHostRestoreTarget(
+            opened, 42L,
+            VisibleReaderPage(chapterIndex = 5, chapterPosition = 300, anchorSnippet = "第五章正文"),
+            20,
+        )
+        val target = resolveReaderHostRestoreTarget(opened, resumed)
+        assertEquals(5, target.chapterIndex)
+        assertEquals(300, target.chapterPosition)
+        assertEquals("第五章正文", target.anchorSnippet)
+    }
+
+    @Test
+    fun `宿主重建保留当前章合法的零位置`() {
+        val opened = RenderedReaderChapter(index = 2, initialChapterPosition = 800, restoreToken = 42L)
+        val resumed = captureReaderHostRestoreTarget(opened, 42L, VisibleReaderPage(chapterIndex = 4), 0)
+        val target = resolveReaderHostRestoreTarget(opened, resumed)
+        assertEquals(4, target.chapterIndex)
+        assertEquals(0, target.chapterPosition)
+        assertEquals(0, target.chapterProgress)
+    }
+
+    @Test
+    fun `尚未消费的新跳转不被旧可见页覆盖`() {
+        val pending = RenderedReaderChapter(index = 7, initialChapterPosition = 700, restoreToken = 43L)
+        val resumed = captureReaderHostRestoreTarget(pending, 42L, VisibleReaderPage(chapterIndex = 2), 20)
+        org.junit.Assert.assertNull(resumed)
+        val target = resolveReaderHostRestoreTarget(pending, resumed)
+        assertEquals(7, target.chapterIndex)
+        assertEquals(700, target.chapterPosition)
+    }
+
+    @Test
+    fun `后续目录请求取代重建时捕获的游标`() {
+        val opened = RenderedReaderChapter(index = 0, restoreToken = 42L)
+        val resumed = captureReaderHostRestoreTarget(opened, 42L, VisibleReaderPage(chapterIndex = 5), 20)
+        val jump = RenderedReaderChapter(index = 3, initialChapterPosition = 123, restoreToken = 43L)
+        val target = resolveReaderHostRestoreTarget(jump, resumed)
+        assertEquals(43L, target.token)
+        assertEquals(3, target.chapterIndex)
+        assertEquals(123, target.chapterPosition)
+    }
+
+    @Test
+    fun `首次加载前不捕获默认零游标`() {
+        org.junit.Assert.assertNull(captureReaderHostRestoreTarget(RenderedReaderChapter(), 0L, VisibleReaderPage(), 0))
+    }
+
     private fun book(
         chapter: Int = 2,
         position: Int = 200,

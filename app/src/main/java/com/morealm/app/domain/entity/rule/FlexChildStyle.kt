@@ -18,6 +18,8 @@ data class FlexChildStyle(
     val layout_alignSelf: String = "auto",
     val layout_flexBasisPercent: Float = -1F,
     val layout_wrapBefore: Boolean = false,
+    /** Compose discovery controls use this for their horizontal placement. */
+    val layout_justifySelf: String = "auto",
 ) {
 
     companion object {

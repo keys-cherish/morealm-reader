@@ -2,6 +2,7 @@ package com.morealm.app.domain.repository
 
 import com.morealm.app.domain.db.BookSourceDao
 import com.morealm.app.domain.entity.BookSource
+import com.morealm.app.domain.image.SourceImageContext
 import com.morealm.app.domain.http.okHttpClient
 import kotlinx.coroutines.flow.Flow
 import okhttp3.Request
@@ -45,16 +46,29 @@ class SourceRepository @Inject constructor(
 
     fun getAllSources(): Flow<List<BookSource>> = sourceDao.getAllSources()
 
-    suspend fun getByUrl(url: String): BookSource? = sourceDao.getByUrl(url)
+    suspend fun getByUrl(url: String): BookSource? = sourceDao.getByUrl(url)?.also {
+        // Keep source-aware image requests current when any existing source workflow loads a
+        // source. This replaces stale same-identity rules in the bounded image context cache.
+        SourceImageContext.register(it)
+    }
 
     /** 原子翻转 enabled 字段，详见 [BookSourceDao.toggleEnabled]。 */
     suspend fun toggleEnabled(url: String): Int = sourceDao.toggleEnabled(url)
 
-    suspend fun insert(source: BookSource) = sourceDao.insert(source)
+    suspend fun insert(source: BookSource) {
+        sourceDao.insert(source)
+        SourceImageContext.register(source)
+    }
 
-    suspend fun importAll(sources: List<BookSource>) = sourceDao.insertAll(sources)
+    suspend fun importAll(sources: List<BookSource>) {
+        sourceDao.insertAll(sources)
+        SourceImageContext.registerAll(sources)
+    }
 
-    suspend fun delete(source: BookSource) = sourceDao.delete(source)
+    suspend fun delete(source: BookSource) {
+        sourceDao.delete(source)
+        SourceImageContext.remove(source.bookSourceUrl)
+    }
 
     /**
      * 批量删除：一次事务里删完，全程只触发一次 Room InvalidationTracker 通知。
@@ -66,6 +80,7 @@ class SourceRepository @Inject constructor(
     suspend fun deleteAll(sources: List<BookSource>) {
         if (sources.isEmpty()) return
         sourceDao.delete(sources)
+        sources.forEach { SourceImageContext.remove(it.bookSourceUrl) }
     }
 
     /** 按 URL 批量删除——不需要先 select 出 BookSource。单事务。 */
@@ -73,6 +88,7 @@ class SourceRepository @Inject constructor(
         if (urls.isEmpty()) return
         // Older Android SQLite builds allow at most 999 bind variables per statement.
         urls.distinct().chunked(500).forEach { sourceDao.deleteByUrls(it) }
+        urls.forEach(SourceImageContext::remove)
     }
 
     fun fetchSourceJson(url: String): String {

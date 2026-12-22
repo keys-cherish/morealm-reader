@@ -225,7 +225,7 @@ object MobiParser {
      *   - XML 声明 / DOCTYPE / 注释 / CDATA 完全剥除（截图见用户实测）
      *   - 其他 HTML 标签按 EPUB 风格清理（保留 br/p 换行语义）
      */
-    private fun formatMobiHtml(html: String, uri: Uri): String {
+    internal fun formatMobiHtml(html: String, uri: Uri): String {
         val hash = uri.hashCode().toString()
 
         var result = recindexAttrPattern.replace(html) { match ->
@@ -246,6 +246,7 @@ object MobiParser {
         }
 
         result = result
+            .replace(Regex("<(style|script)\\b[^>]*>[\\s\\S]*?</\\1\\s*>", RegexOption.IGNORE_CASE), "")
             .replace(Regex("<br\\s*/?>", RegexOption.IGNORE_CASE), "\n")
             .replace(Regex("<p[^>]*>", RegexOption.IGNORE_CASE), "\n")
             .replace("</p>", "")

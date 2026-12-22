@@ -1,6 +1,7 @@
 package com.morealm.app.ui.reader.renderer.scroll
 
 import android.graphics.DashPathEffect
+import com.morealm.epub.render.artworkSlot
 import android.graphics.Paint
 import android.graphics.Path
 import android.text.TextPaint
@@ -586,14 +587,17 @@ internal fun drawScrollPageOnCanvas(
                 cacheTargetW = slotW.toInt().coerceAtLeast(1)
             }
             // Page artwork fits the viewport; only background layers use cover/crop.
-            val slotTop = if (isFullPage) 0f else line.lineTop
-            val slotH = if (isFullPage) viewHeightF else line.lineBottom - line.lineTop
+            val slot = if (isFullPage) {
+                line.artworkSlot(com.morealm.epub.render.ImageRect(baseX, 0f, baseX + slotW, viewHeightF))
+            } else {
+                com.morealm.epub.render.ImageRect(baseX, line.lineTop, baseX + slotW, line.lineBottom)
+            }
             val bitmap = com.morealm.app.domain.render.ImageCache.get(
                 src, cacheTargetW,
             ) ?: continue
             val rect = com.morealm.epub.render.fitImageRect(
                 bitmap.width, bitmap.height,
-                com.morealm.epub.render.ImageRect(baseX, slotTop, baseX + slotW, slotTop + slotH),
+                slot,
             )
             nc.drawBitmap(
                 bitmap,
@@ -1031,8 +1035,7 @@ private fun String.chunkedByCodePoint(): List<String> {
  * 这让 cell 内多 line 字符堆叠（CJK 单字 1 行）、跨 cell 字号差大、未来 rowspan / vertical-align
  * middle 等场景的几何计算解耦到 emit 阶段，drawing 端只做坐标加和。
  *
- * **未来扩展（Task 2-D）**：cell.backgroundColor / borderRadiusPx 启用时在 atom 前画 cell box
- * 装饰盒（drawRoundRect）。当前 D2.b 场景全 null/0f → 跳过。
+ * 行底色与浮动子表按层统一绘制后，再输出各单元格文字。
  */
 private fun drawByCells(
     canvas: android.graphics.Canvas,
@@ -1048,23 +1051,8 @@ private fun drawByCells(
     val baseSize = basePaint.textSize
     val fontScale = baseSize / 16f
     var atomStartCp = line.firstChapterPos
+    drawTableDecorations(canvas, cells, line.lineTop, fontScale, readerBgArgb)
     for (cell in cells) {
-        // **Task 2-D（聊天气泡 div.kuang-hei 边框）**：cell 有 box 装饰 → 画字前画圆角边框盒。
-        // rect = cell 内容包围盒向外扩 padding（CSS content-box：padding/border 在 content 之外）。
-        // 复用 drawBoxDecorations（边框 / 圆角 / 若有 bg 走夜间自适应）。
-        cell.boxStyle?.let { bs ->
-            val decorationTop = line.lineTop + cell.contentTop + cell.decorationTopOffsetY
-            drawBoxDecorations(
-                canvas, bs,
-                cell.contentLeft,
-                decorationTop,
-                cell.contentLeft + cell.decorationWidth,
-                decorationTop + cell.decorationHeight,
-                fontScale,
-                readerBgArgb = readerBgArgb,
-                dashPhasePx = cell.borderDashPhasePx,
-            )
-        }
         for (atom in cell.atoms) {
             when (atom) {
                 is com.morealm.epub.render.TextRun -> {
@@ -1096,7 +1084,7 @@ private fun drawByCells(
                                     linkForegroundForReaderBg(readerBgArgb)
                                 atom.isLink -> defaultColor
                                 else -> atom.colorArgb?.let {
-                                    adaptAuthoredForegroundForReaderBg(it, readerBgArgb, atom.inlineBgArgb)
+                                    adaptAuthoredForegroundForReaderBg(it, readerBgArgb, cell.surfaceFor(atom))
                                 } ?: defaultColor
                             }
                             for (ci in atom.text.indices) {
@@ -1114,7 +1102,7 @@ private fun drawByCells(
                                     linkForegroundForReaderBg(readerBgArgb)
                                 atom.isLink -> defaultColor
                                 atom.colorArgb != null -> adaptAuthoredForegroundForReaderBg(
-                                    atom.colorArgb!!, readerBgArgb, atom.inlineBgArgb,
+                                    atom.colorArgb!!, readerBgArgb, cell.surfaceFor(atom),
                                 )
                                 else -> null
                             }

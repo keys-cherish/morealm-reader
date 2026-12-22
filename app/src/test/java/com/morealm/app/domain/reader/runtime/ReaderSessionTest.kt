@@ -67,4 +67,21 @@ class ReaderSessionTest {
         assertTrue(reader.commit(second.plan.transaction.id))
         assertEquals("0", reader.window.current.value)
     }
+
+    @Test
+    fun `open outside current window is rejected without creating a store entry`() {
+        val reader = session()
+        val preparation = reader.prepare(
+            ReaderIntent.Open(
+                NavigationSource.DIRECTORY,
+                ContentAnchor(ReadingUnitId("99"), 0),
+            )
+        )
+
+        assertTrue(preparation is NavigationPreparation.Failed)
+        assertTrue(reader.window.previousEntry is WindowEntry.Ready)
+        assertTrue(reader.window.currentEntry is WindowEntry.Ready)
+        assertTrue(reader.window.nextEntry is WindowEntry.Ready)
+        assertTrue(reader.window.previous != ReadingUnitId("99"))
+    }
 }

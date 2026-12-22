@@ -19,6 +19,7 @@ import com.morealm.app.domain.webbook.CacheBook
 import com.morealm.app.domain.webbook.WebBook
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -100,14 +101,15 @@ class ChapterContentLoader @Inject constructor(
      * 仅 TTS 路径用：从 [bookId] 起步加载第 [chapterIndex] 章的可朗读文本。
      *
      * 内部完整链路：BookRepository → 章节列表 → 拉书源/本地 → replace rules →
-     * 简繁转换。任一步失败返回空串（调用方按"读到尽头"处理）。
+     * 简繁转换。普通加载失败返回 null；调用方按"读到尽头"处理。取消和超时会继续
+     * 作为控制信号向上传递，不能被误判成空章节。
      *
      * 这是 [com.morealm.app.service.TtsEngineHost] 在 ChapterFinished 后超时未收到
      * 新 LoadAndPlay 时的兜底加载入口——独立于 ReaderViewModel，是"用户离开阅读器
      * 后续章不断声"的核心实现。
      */
     suspend fun loadForTts(bookId: String, chapterIndex: Int): TtsChapterContent? {
-        return runCatching {
+        return try {
             withTimeout(LOAD_TIMEOUT_MS) {
                 val book = bookRepo.getById(bookId) ?: return@withTimeout null
                 val chapters = bookRepo.getChaptersList(bookId)
@@ -122,12 +124,18 @@ class ChapterContentLoader @Inject constructor(
                     totalChapters = chapters.size,
                 )
             }
-        }.onFailure {
+        } catch (cancelled: CancellationException) {
+            // Cancellation and the timeout budget are control signals. Returning
+            // null here made the host interpret an interrupted load as an empty
+            // chapter and report the misleading "无可读文本" error.
+            throw cancelled
+        } catch (e: Exception) {
             AppLog.warn(
                 "ChapterLoader",
-                "loadForTts failed bookId=$bookId idx=$chapterIndex: ${it.message}",
+                "loadForTts failed bookId=$bookId idx=$chapterIndex: ${e.message}",
             )
-        }.getOrNull()
+            null
+        }
     }
 
     // ── 内部细节（与 ReaderChapterController 的 loadWebChapterContent / readChapter
@@ -156,7 +164,20 @@ class ChapterContentLoader @Inject constructor(
         CacheBook.getContent(sourceUrl, chapter.url)?.let { return it }
 
         val nextUrl = allChapters.getOrNull(indexInList + 1)?.url
-        val content = WebBook.getContentAwait(source, chapter.url, nextUrl)
+        val oldBookVariable = book.variable
+        val oldChapterVariable = chapter.variable
+        val oldChapterTitle = chapter.title
+        val content = WebBook.getContentAwait(
+            source,
+            chapter.url,
+            nextUrl,
+            book = book,
+            chapter = chapter,
+        )
+        if (book.variable != oldBookVariable) bookRepo.update(book)
+        if (chapter.variable != oldChapterVariable || chapter.title != oldChapterTitle) {
+            bookRepo.updateChapter(chapter)
+        }
         if (content.isNotBlank()) {
             CacheBook.putContent(sourceUrl, chapter.url, content)
         }
@@ -166,12 +187,14 @@ class ChapterContentLoader @Inject constructor(
     private suspend fun loadLocalChapterRaw(book: Book, chapter: BookChapter): String {
         val localPath = book.localPath ?: return ""
         val uri = Uri.parse(localPath)
-        return runCatching {
+        return try {
             LocalBookParser.readChapter(context, uri, book.format, chapter)
-        }.getOrElse {
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (e: Exception) {
             AppLog.warn(
                 "ChapterLoader",
-                "local readChapter failed: ${book.title}@${chapter.title}: ${it.message}",
+                "local readChapter failed: ${book.title}@${chapter.title}: ${e.message}",
             )
             ""
         }

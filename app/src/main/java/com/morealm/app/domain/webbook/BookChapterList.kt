@@ -2,12 +2,16 @@ package com.morealm.app.domain.webbook
 
 import com.morealm.app.core.log.AppLog
 import com.morealm.app.domain.analyzeRule.AnalyzeRule
+import com.morealm.app.domain.analyzeRule.AnalyzeRule.Companion.setChapter
 import com.morealm.app.domain.analyzeRule.AnalyzeRule.Companion.setCoroutineContext
 import com.morealm.app.domain.analyzeRule.AnalyzeUrl
+import com.morealm.app.domain.analyzeRule.RuleDataInterface
+import com.morealm.app.domain.entity.BookChapter
 import com.morealm.app.domain.entity.BookSource
 import com.morealm.app.domain.entity.rule.TocRule
 import com.script.ScriptBindings
 import com.script.rhino.RhinoScriptEngine
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -27,6 +31,7 @@ data class ChapterResult(
     val isVip: Boolean = false,
     val isPay: Boolean = false,
     val tag: String? = null,
+    val variable: String? = null,
 )
 
 /**
@@ -47,13 +52,16 @@ object BookChapterList {
         tocUrl: String,
         redirectUrl: String,
         body: String?,
+        book: RuleDataInterface? = null,
     ): List<ChapterResult> {
         if (body.isNullOrBlank()) {
             AppLog.warn(TAG, "empty body for ${bookSource.bookSourceName}: $tocUrl")
             return emptyList()
         }
         return try {
-            doAnalyze(bookSource, bookUrl, tocUrl, redirectUrl, body)
+            doAnalyze(bookSource, bookUrl, tocUrl, redirectUrl, body, book)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (e: Exception) {
             AppLog.warn(
                 TAG,
@@ -69,6 +77,7 @@ object BookChapterList {
         tocUrl: String,
         redirectUrl: String,
         body: String,
+        book: RuleDataInterface?,
     ): List<ChapterResult> {
         val chapterList = ArrayList<ChapterResult>()
         val tocRule = bookSource.getTocRule()
@@ -78,7 +87,9 @@ object BookChapterList {
         if (listRule.startsWith("-")) { reverse = true; listRule = listRule.substring(1) }
         if (listRule.startsWith("+")) { listRule = listRule.substring(1) }
 
-        var chapterData = analyzeChapterPage(bookUrl, tocUrl, redirectUrl, body, tocRule, listRule, bookSource)
+        var chapterData = analyzeChapterPage(
+            bookUrl, tocUrl, redirectUrl, body, tocRule, listRule, bookSource, book,
+        )
         chapterList.addAll(chapterData.first)
 
         // 处理下一页
@@ -86,19 +97,43 @@ object BookChapterList {
             0 -> Unit
             1 -> {
                 var nextUrl = chapterData.second[0]
-                while (nextUrl.isNotEmpty() && !nextUrlList.contains(nextUrl)) {
-                    nextUrlList.add(nextUrl)
+                while (nextUrl.isNotEmpty() && !containsUrl(nextUrlList, nextUrl)) {
+                    nextUrlList.add(canonicalUrl(nextUrl))
                     try {
-                        val analyzeUrl = AnalyzeUrl(mUrl = nextUrl, source = bookSource, coroutineContext = coroutineContext)
-                        val res = analyzeUrl.getStrResponseAwait()
+                        val analyzeUrl = AnalyzeUrl(
+                            mUrl = nextUrl,
+                            baseUrl = nextUrl,
+                            source = bookSource,
+                            ruleData = book,
+                            coroutineContext = coroutineContext,
+                        )
+                        val res = WebBook.fetchWithLoginCheck(analyzeUrl, bookSource)
+                        val requestedCanonical = canonicalUrl(nextUrl)
+                        val responseCanonical = canonicalUrl(res.url)
+                        if (responseCanonical != requestedCanonical &&
+                            !nextUrlList.add(responseCanonical)
+                        ) {
+                            break
+                        }
                         val nextBody = res.body
                         if (nextBody.isNullOrBlank()) {
                             AppLog.warn(TAG, "next-toc-page empty body: $nextUrl")
                             break
                         }
-                        chapterData = analyzeChapterPage(bookUrl, nextUrl, nextUrl, nextBody, tocRule, listRule, bookSource)
+                        chapterData = analyzeChapterPage(
+                            bookUrl,
+                            res.url,
+                            res.url,
+                            nextBody,
+                            tocRule,
+                            listRule,
+                            bookSource,
+                            book,
+                        )
                         nextUrl = chapterData.second.firstOrNull() ?: ""
                         chapterList.addAll(chapterData.first)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
                     } catch (e: Exception) {
                         AppLog.warn(TAG, "next-toc-page fetch failed: $nextUrl: ${e.message?.take(120)}")
                         break
@@ -107,6 +142,9 @@ object BookChapterList {
             }
             else -> {
                 val pageUrls = chapterData.second
+                    .filter { !containsUrl(nextUrlList, it) }
+                    .distinctBy(::canonicalUrl)
+                pageUrls.forEach { nextUrlList.add(canonicalUrl(it)) }
                 AppLog.info(TAG, "${bookSource.bookSourceName}: 并发抓取目录 ${pageUrls.size} 页")
                 val sem = Semaphore(4)
                 val nestedLists = coroutineScope {
@@ -116,20 +154,30 @@ object BookChapterList {
                                 try {
                                     val analyzeUrl = AnalyzeUrl(
                                         mUrl = urlStr,
+                                        baseUrl = urlStr,
                                         source = bookSource,
+                                        ruleData = book,
                                         coroutineContext = coroutineContext,
                                     )
-                                    val res = analyzeUrl.getStrResponseAwait()
+                                    val res = WebBook.fetchWithLoginCheck(analyzeUrl, bookSource)
                                     val nextBody = res.body
                                     if (nextBody.isNullOrBlank()) {
                                         AppLog.warn(TAG, "next-toc-page empty body: $urlStr")
                                         emptyList<ChapterResult>()
                                     } else {
                                         analyzeChapterPage(
-                                            bookUrl, urlStr, urlStr,
-                                            nextBody, tocRule, listRule, bookSource,
+                                            bookUrl,
+                                            res.url,
+                                            res.url,
+                                            nextBody,
+                                            tocRule,
+                                            listRule,
+                                            bookSource,
+                                            book,
                                         ).first
                                     }
+                                } catch (cancelled: CancellationException) {
+                                    throw cancelled
                                 } catch (e: Exception) {
                                     AppLog.warn(
                                         TAG,
@@ -157,19 +205,27 @@ object BookChapterList {
                 org.mozilla.javascript.Context.enter().use {
                     val bindings = ScriptBindings()
                     bindings["gInt"] = 0
+                    bindings["book"] = book
                     list.forEachIndexed { index, chapter ->
                         bindings["index"] = index + 1
                         bindings["title"] = chapter.title
-                        runCatching {
+                        bindings["chapter"] = chapter
+                        try {
                             RhinoScriptEngine.eval(formatJs, RhinoScriptEngine.getRuntimeScope(bindings))
                                 ?.toString()?.let { newTitle ->
                                     if (newTitle.isNotBlank() && newTitle != chapter.title) {
                                         list[index] = chapter.copy(title = newTitle)
                                     }
                                 }
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (e: Exception) {
+                            AppLog.warn(TAG, "formatJs chapter[$index] failed: ${e.message?.take(120)}")
                         }
                     }
                 }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (e: Exception) {
                 AppLog.warn(TAG, "formatJs failed for ${bookSource.bookSourceName}: ${e.message?.take(120)}")
             }
@@ -187,8 +243,9 @@ object BookChapterList {
         tocRule: TocRule,
         listRule: String,
         bookSource: BookSource,
+        book: RuleDataInterface?,
     ): Pair<List<ChapterResult>, List<String>> {
-        val analyzeRule = AnalyzeRule(null, bookSource)
+        val analyzeRule = AnalyzeRule(book, bookSource)
         analyzeRule.setContent(body).setBaseUrl(baseUrl)
         analyzeRule.setRedirectUrl(redirectUrl)
         analyzeRule.setCoroutineContext(coroutineContext)
@@ -196,6 +253,8 @@ object BookChapterList {
         val chapterList = arrayListOf<ChapterResult>()
         val elements = try {
             analyzeRule.getElements(listRule)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (e: Exception) {
             AppLog.warn(TAG, "list rule failed: ${e.message?.take(120)}")
             emptyList()
@@ -206,8 +265,12 @@ object BookChapterList {
         if (!nextTocRule.isNullOrEmpty()) {
             try {
                 analyzeRule.getStringList(nextTocRule, isUrl = true)?.let {
-                    for (item in it) { if (item != redirectUrl) nextUrlList.add(item) }
+                    for (item in it) {
+                        if (!containsUrl(nextUrlList, item)) nextUrlList.add(item)
+                    }
                 }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (e: Exception) {
                 AppLog.warn(TAG, "nextTocUrl rule failed: ${e.message?.take(120)}")
             }
@@ -237,22 +300,57 @@ object BookChapterList {
             elements.forEachIndexed { index, item ->
                 coroutineContext.ensureActive()
                 try {
+                    // Install the chapter context before evaluating any field rule;
+                    // sources commonly reference `chapter` or `title` in JS rules.
+                    val chapterContext = BookChapter(
+                        id = "$bookUrl#$index",
+                        bookId = bookUrl,
+                        index = index,
+                        title = "",
+                        url = "",
+                    )
                     analyzeRule.setContent(item)
-                    val title = try { analyzeRule.getString(nameRule) } catch (_: Exception) { "" }
+                    analyzeRule.setChapter(chapterContext)
+                    val title = try {
+                        analyzeRule.getString(nameRule)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        ""
+                    }
                     if (title.isEmpty()) return@forEachIndexed
-                    var url = try { analyzeRule.getString(urlRule) } catch (_: Exception) { "" }
-                    val tag = try { analyzeRule.getString(upTimeRule) } catch (_: Exception) { "" }
+                    chapterContext.title = title
+                    var url = try {
+                        analyzeRule.getString(urlRule)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        ""
+                    }
+                    val tag = try {
+                        analyzeRule.getString(upTimeRule)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        ""
+                    }
                     val isVolume = try {
                         analyzeRule.getString(isVolumeRule).let { it == "true" || it == "1" }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
                     } catch (_: Exception) { false }
                     if (url.isEmpty()) {
                         url = if (isVolume) title + index else baseUrl
                     }
                     val isVip = try {
                         analyzeRule.getString(vipRule).let { it == "true" || it == "1" }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
                     } catch (_: Exception) { false }
                     val isPay = try {
                         analyzeRule.getString(payRule).let { it == "true" || it == "1" }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
                     } catch (_: Exception) { false }
                     chapterList.add(
                         ChapterResult(
@@ -262,8 +360,11 @@ object BookChapterList {
                             isVip = isVip,
                             isPay = isPay,
                             tag = tag,
+                            variable = chapterContext.variable,
                         )
                     )
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
                 } catch (e: Exception) {
                     AppLog.warn(TAG, "chapter[$index] parse failed: ${e.message?.take(120)}")
                 }
@@ -312,6 +413,17 @@ object BookChapterList {
         } else {
             "$absoluteUrlBefore," + url.substring(urlMatcher.end())
         }
+    }
+
+    /** Drop an inline request-option suffix when comparing pagination URLs. */
+    private fun canonicalUrl(url: String): String {
+        val optionStart = url.indexOf(",{")
+        return (if (optionStart >= 0) url.substring(0, optionStart) else url).trim()
+    }
+
+    private fun containsUrl(urls: Collection<String>, candidate: String): Boolean {
+        val canonical = canonicalUrl(candidate)
+        return urls.any { canonicalUrl(it) == canonical }
     }
 
     private val COMMON_TOC_SELECTORS = listOf(

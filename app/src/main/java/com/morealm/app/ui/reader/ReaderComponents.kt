@@ -107,6 +107,8 @@ fun ReaderSettingsPanel(
     /** 首行缩进字符数：0=顶格 / 1 / 2（默认两字）。见 [ReaderSettingsController.setFirstLineIndent]。 */
     firstLineIndent: Int = 2,
     onFirstLineIndentChange: (Int) -> Unit = {},
+    readingDirection: String = "horizontal",
+    onReadingDirectionChange: (String) -> Unit = {},
     /** EPUB 无图模式：隐藏全部插图与背景图（重排版不留空洞）。 */
     epubHideImages: Boolean = false,
     onEpubHideImagesChange: (Boolean) -> Unit = {},
@@ -116,14 +118,16 @@ fun ReaderSettingsPanel(
     /** 本书「屏蔽此图」张数；>0 时显示恢复入口。 */
     blockedImageCount: Int = 0,
     onClearBlockedImages: () -> Unit = {},
-    marginHorizontal: Int = 24,
+    marginLeft: Int = 24,
+    marginRight: Int = 24,
     /**
      * 松手时回写 prefs 触发 reflow。设计上**不**走"拖动期间实时预览"——
      * CanvasRenderer 的 reflow 是 onCompleted 才 atomic swap 的设计，拖动期间高频
      * 重排会被取消重启永远完不成；改为松手生效后体验明确：thumb 跟手移动 + 数值
      * 实时刷新，松手内容才重排一次。
      */
-    onMarginHorizontalCommit: (Int) -> Unit = {},
+    onMarginLeftCommit: (Int) -> Unit = {},
+    onMarginRightCommit: (Int) -> Unit = {},
     marginTop: Int = 24,
     onMarginTopCommit: (Int) -> Unit = {},
     marginBottom: Int = 24,
@@ -342,6 +346,15 @@ fun ReaderSettingsPanel(
             }
 
             // ── Page animation (翻页动画) — 提前到样式预设之后，用户最常调 ──
+            Text("排版方向", style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf("horizontal" to "横排", "vertical_rl" to "竖排·右起", "vertical_lr" to "竖排·左起").forEach { (key, label) ->
+                    FilterChip(selected = readingDirection == key, onClick = { onReadingDirectionChange(key) },
+                        label = { Text(label) })
+                }
+            }
+            Spacer(Modifier.height(8.dp))
             Text("翻页动画", style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f))
             Spacer(Modifier.height(6.dp))
@@ -349,7 +362,7 @@ fun ReaderSettingsPanel(
                 "slide" to "平移",
                 "cover" to "覆盖",
                 "simulation" to "仿真",
-                "vertical" to "上下滚动",
+                "vertical" to if (readingDirection == "horizontal") "上下滚动" else "连续滚动",
                 "none" to "无动画",
             )
             @OptIn(ExperimentalLayoutApi::class)
@@ -704,58 +717,30 @@ fun ReaderSettingsPanel(
             // ── Margins ──
             // 加 key=外部值：commit 后外部 StateFlow 回流时 thumb 会同步；
             // 同时切样式预设带来的边距变化也能立刻反映到滑块视觉位置。
-            var mH by remember(marginHorizontal) { mutableIntStateOf(marginHorizontal) }
-            var mT by remember(marginTop) { mutableIntStateOf(marginTop) }
-            var mB by remember(marginBottom) { mutableIntStateOf(marginBottom) }
             Text("页边距", style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("左右", style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f),
-                    modifier = Modifier.width(32.dp))
-                Slider(
-                    value = mH.toFloat(),
-                    onValueChange = { mH = it.toInt() },
-                    onValueChangeFinished = { onMarginHorizontalCommit(mH) },
-                    valueRange = 8f..64f, steps = 0,
-                    modifier = Modifier.weight(1f),
-                    colors = SliderDefaults.colors(thumbColor = MaterialTheme.colorScheme.primary, activeTrackColor = MaterialTheme.colorScheme.primary),
-                )
-                Text("${mH}px", style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.4f),
-                    modifier = Modifier.width(36.dp))
-            }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("上", style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f),
-                    modifier = Modifier.width(32.dp))
-                Slider(
-                    value = mT.toFloat(),
-                    onValueChange = { mT = it.toInt() },
-                    onValueChangeFinished = { onMarginTopCommit(mT) },
-                    valueRange = 8f..64f, steps = 0,
-                    modifier = Modifier.weight(1f),
-                    colors = SliderDefaults.colors(thumbColor = MaterialTheme.colorScheme.primary, activeTrackColor = MaterialTheme.colorScheme.primary),
-                )
-                Text("${mT}px", style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.4f),
-                    modifier = Modifier.width(36.dp))
-            }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("下", style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f),
-                    modifier = Modifier.width(32.dp))
-                Slider(
-                    value = mB.toFloat(),
-                    onValueChange = { mB = it.toInt() },
-                    onValueChangeFinished = { onMarginBottomCommit(mB) },
-                    valueRange = 8f..64f, steps = 0,
-                    modifier = Modifier.weight(1f),
-                    colors = SliderDefaults.colors(thumbColor = MaterialTheme.colorScheme.primary, activeTrackColor = MaterialTheme.colorScheme.primary),
-                )
-                Text("${mB}px", style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.4f),
-                    modifier = Modifier.width(36.dp))
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+            listOf(
+                Triple("左", marginLeft, onMarginLeftCommit),
+                Triple("右", marginRight, onMarginRightCommit),
+                Triple("上", marginTop, onMarginTopCommit),
+                Triple("下", marginBottom, onMarginBottomCommit),
+            ).forEach { (label, current, commit) ->
+                var value by remember(label, current) { mutableIntStateOf(current) }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(label, style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.width(32.dp))
+                    Slider(
+                        value = value.toFloat(),
+                        onValueChange = { value = it.toInt() },
+                        onValueChangeFinished = { commit(value) },
+                        valueRange = 0f..80f,
+                        modifier = Modifier.weight(1f).semantics { contentDescription = "${label}页边距" },
+                    )
+                    Text("${value}dp", style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.width(42.dp))
+                }
             }
 
             Spacer(Modifier.height(16.dp))

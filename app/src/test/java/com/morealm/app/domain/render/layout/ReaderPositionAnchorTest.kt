@@ -29,6 +29,24 @@ class ReaderPositionAnchorTest {
     )
 
     @Test
+    fun `chapter start survives a reflow without swallowing its safe area`() {
+        val before = layout(listOf(ScrollPage(0, listOf(line(142f, 220f, 0)), 900f, 1)))
+        val after = layout(listOf(ScrollPage(0, listOf(line(166f, 249f, 0)), 900f, 1)))
+        val anchor = checkNotNull(before.captureReflowAnchor(0, 0f))
+        assertEquals(0 to 0f, anchor.resolve(after, horizontal = false))
+    }
+
+    @Test
+    fun `reflow keeps a partly visible row but never moves a horizontal page vertically`() {
+        val before = layout(listOf(ScrollPage(0, listOf(line(142f, 220f, 15)), 900f, 1)))
+        val after = layout(listOf(ScrollPage(0, listOf(line(166f, 249f, 15)), 900f, 1)))
+        val anchor = checkNotNull(before.captureReflowAnchor(0, 152f))
+        assertEquals(0 to 176f, anchor.resolve(after, horizontal = false))
+        assertEquals(0 to 0f, anchor.resolve(after, horizontal = true))
+        assertEquals(0 to 0f, anchor.resolve(after.copy(chapterIndex = 2), horizontal = false))
+    }
+
+    @Test
     fun `横向分页保存当前页第一行`() {
         val value = visibleChapterPosition(
             layout = layout(

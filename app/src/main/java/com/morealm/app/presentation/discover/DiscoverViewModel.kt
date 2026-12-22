@@ -379,6 +379,13 @@ class DiscoverViewModel @Inject constructor(
         source.exploreKinds()
             .asSequence()
             .filterNot { it.title.startsWith("ERROR:") }
+            // Dynamic controls and legacy script-in-url buttons are user
+            // actions, not pages for the recommendation feed.
+            .filter {
+                it.normalizedType() == com.morealm.app.domain.entity.rule.ExploreKind.Type.URL &&
+                    it.action.isNullOrBlank() &&
+                    it.actionScript() == null
+            }
             .mapNotNull { it.url?.trim() }
             .filter { it.isNotEmpty() }
             .distinct()

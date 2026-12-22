@@ -121,6 +121,18 @@
             android:launchMode="singleTop"
             android:configChanges="uiMode|screenSize|screenLayout|orientation|smallestScreenSize|density" />
 
+        <!--
+            书源脚本验证码输入入口。只接收进程内 VerificationCodeSession 的 requestId，
+            不向外部应用暴露图片地址、书源规则或验证码内容。
+        -->
+        <activity
+            android:name=".ui.source.VerificationCodeActivity"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:theme="@style/Theme.MoRealm"
+            android:configChanges="uiMode|screenSize|screenLayout|orientation|smallestScreenSize|density|keyboardHidden|locale"
+            android:windowSoftInputMode="adjustResize" />
+
         <service
             android:name=".service.TtsService"
             android:exported="false"

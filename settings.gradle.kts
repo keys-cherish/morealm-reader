@@ -19,18 +19,19 @@ dependencyResolutionManagement {
 rootProject.name = "MoRealm"
 include(":app")
 
-// 自研 EPUB 解析库（KMP）：本地 composite build，引用 ../epub-lib。
-// 通过 `com.morealm.epub:epub-core` / `epub-compat` 在 app/build.gradle.kts 引用。
-// 阶段 1：仅 includeBuild 验证编译通路，不替换现 EpubParser（Jsoup 路径并存）。
-val localEpubLib = file("../epub-lib")
-val workspaceEpubLib = file("temp/epub-lib")
-val sandboxHostEpubLib = file("D:/temp_build/epub-lib")
-includeBuild(
-    when {
-        // 正式开发始终消费独立的 ../epub-lib；temp 副本仅供无法访问相邻目录的
-        // 沙箱兜底，否则库修复不会进入 App 构建，真机仍运行旧实现。
-        localEpubLib.isDirectory -> localEpubLib
-        sandboxHostEpubLib.isDirectory -> sandboxHostEpubLib
-        else -> workspaceEpubLib
-    }
+// EPUB 依赖保持独立；显式路径优先，默认沿用相邻开发工作区。
+val explicitEpubPath = providers.gradleProperty("epubLibDir")
+    .orElse(providers.environmentVariable("EPUB_LIB_DIR")).orNull
+val epubCandidates = explicitEpubPath?.let { listOf(file(it)) }
+    ?: listOf(file("../epub-lib"), file("temp/epub-lib"))
+val epubBuild = epubCandidates.firstOrNull { candidate ->
+    candidate.resolve("settings.gradle.kts").isFile &&
+        listOf("epub-core", "epub-compat", "epub-layout", "epub-render").all {
+            candidate.resolve("$it/build.gradle.kts").isFile
+        }
+} ?: throw GradleException(
+    "缺少 EPUB 独立构建。已检查：${epubCandidates.joinToString()}。" +
+        "请按 docs/building.md 获取库访问权限并运行 python scripts/bootstrap_epub.py；" +
+        "已有库可用 -PepubLibDir=路径 或 EPUB_LIB_DIR 指定。"
 )
+includeBuild(epubBuild)

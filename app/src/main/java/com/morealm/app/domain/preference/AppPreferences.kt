@@ -46,6 +46,7 @@ class AppPreferences @Inject constructor(
         val FULLSCREEN_TAP = booleanPreferencesKey("fullscreen_tap")
         /** 书架顶部被隐藏的预置智能分组 tab key（reading/wanted/finished）。 */
         val SHELF_HIDDEN_SMART_TABS = stringSetPreferencesKey("shelf_hidden_smart_tabs")
+        val SHELF_PAGED_TABS = stringSetPreferencesKey("shelf_paged_tabs")
         val TTS_ENGINE = stringPreferencesKey("tts_engine")
         /**
          * 当 [TTS_ENGINE] = "system" 时绑定的具体 Android TTS 引擎包名（如
@@ -386,7 +387,7 @@ class AppPreferences @Inject constructor(
         .map { it[Keys.READER_BRIGHTNESS] ?: -1f }
 
     val readerFontFamily: Flow<String> = context.dataStore.data
-        .map { it[Keys.READER_FONT_FAMILY] ?: "noto_serif_sc" }
+        .map { it[Keys.READER_FONT_FAMILY] ?: "noto_sans_sc" }
 
     val readerTitleFontFamily: Flow<String> = context.dataStore.data
         .map { it[Keys.READER_TITLE_FONT_FAMILY] ?: "" }  // empty = same as body
@@ -819,6 +820,15 @@ class AppPreferences @Inject constructor(
 
     suspend fun setTtsAutoFollowPage(enabled: Boolean) = update(Keys.TTS_AUTO_FOLLOW_PAGE, enabled)
     suspend fun setShelfViewMode(mode: String) = update(Keys.SHELF_VIEW_MODE, mode)
+
+    val shelfPagedTabs: Flow<Set<String>> = context.dataStore.data.map { it[Keys.SHELF_PAGED_TABS] ?: emptySet() }
+
+    suspend fun setShelfPaged(tab: String, paged: Boolean) {
+        context.dataStore.edit { values ->
+            val old = values[Keys.SHELF_PAGED_TABS].orEmpty()
+            values[Keys.SHELF_PAGED_TABS] = if (paged) old + tab else old - tab
+        }
+    }
     suspend fun setLastImportLocationUri(uri: String) = update(Keys.LAST_IMPORT_LOCATION_URI, uri)
     /** 写入新的书源分组模式；调用方负责传入 [Keys.SOURCE_GROUP_MODE] 注释里列出的字符串。 */
     suspend fun setSourceGroupMode(mode: String) = update(Keys.SOURCE_GROUP_MODE, mode)

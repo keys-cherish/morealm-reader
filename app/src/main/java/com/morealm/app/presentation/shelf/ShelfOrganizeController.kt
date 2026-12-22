@@ -43,8 +43,7 @@ class ShelfOrganizeController(
             bookRepo.getAllBooksSync().filter { it.folderId == null }.forEach { book ->
                 // 用户主动整理走 forced 路径，绕过自动分组开关。
                 val target = autoGroupClassifier.matchGroupForced(book, groups)?.id ?: return@forEach
-                bookRepo.update(book.copy(folderId = target))
-                moved++
+                if (bookRepo.changeFolder(book, target)) moved++
             }
             AppLog.info("Shelf", "Auto grouped $moved books")
         }
@@ -76,8 +75,7 @@ class ShelfOrganizeController(
                     // 用户主动整理走 forced 路径，绕过自动分组开关；阈值/ignored 仍生效。
                     val newId = autoGroupClassifier.classifyForced(book)
                     if (newId != book.folderId) {
-                        bookRepo.update(book.copy(folderId = newId))
-                        touched++
+                        if (bookRepo.changeFolder(book, newId)) touched++
                     }
                 }
 
@@ -104,8 +102,7 @@ class ShelfOrganizeController(
                         )
                     }
                     orphans.forEach {
-                        bookRepo.update(it.copy(folderId = unId))
-                        rescued++
+                        if (bookRepo.changeFolder(it, unId)) rescued++
                     }
                 }
 
@@ -158,6 +155,7 @@ class ShelfOrganizeController(
                                 kind = updated.kind?.takeIf { it.isNotBlank() } ?: book.kind,
                                 description = updated.intro?.takeIf { it.isNotBlank() } ?: book.description,
                                 coverUrl = updated.coverUrl?.takeIf { it.isNotBlank() } ?: book.coverUrl,
+                                variable = updated.variable ?: book.variable,
                                 wordCount = updated.wordCount?.takeIf { it.isNotBlank() } ?: book.wordCount,
                             )
                             if (merged != book) {

@@ -3,6 +3,17 @@ package com.morealm.app.domain.render.layout
 import com.morealm.epub.render.ScrollChapterLayout
 import com.morealm.epub.render.ScrollPage
 
+/** 阅读线的位置：所在章 layout、章内 Y、该章总高。 */
+class ReadingLinePosition(
+    val layout: ScrollChapterLayout,
+    val chapterY: Float,
+    val chapterHeight: Float,
+) {
+    /** 章内进度 0-100：阅读线进入本章为 0，离开本章为 100，跨章连续不回跳。 */
+    val percent: Float
+        get() = if (chapterHeight > 0f) (chapterY / chapterHeight * 100f).coerceIn(0f, 100f) else 0f
+}
+
 /**
  * page-level 滚动模式的 page 序列管理器 —— V2 滚动 Canvas 重构 (page+全) 的核心。
  *
@@ -152,6 +163,59 @@ class ScrollPageFactory(
         return next.pages.size > 1
     }
 
+    /**
+     * 视口内 [lineY] 处的阅读线落在哪一章、章内第几像素。
+     *
+     * 窗口中心（[ScrollChapterDataSource.currentChapter]）要等上一章完全滚出视口才切换，
+     * 只适合管加载；「用户在读哪一章」一律以本函数为准，页眉、进度、存档同源。
+     * 阅读线越过当前章末而下一章未就绪时，停在当前章末。
+     */
+    fun readingLine(pageOffset: Float, lineY: Float): ReadingLinePosition? {
+        val cur = dataSource.currentChapter ?: return null
+        var y = pageOffset + lineY
+        for (i in 0 until pageIndex.coerceAtMost(cur.pages.size)) y += cur.pages[i].height
+        val curHeight = cur.pages.fold(0f) { acc, page -> acc + page.height }
+        if (y < curHeight) return ReadingLinePosition(cur, y, curHeight)
+        val next = dataSource.nextChapter ?: return ReadingLinePosition(cur, curHeight, curHeight)
+        val nextHeight = next.pages.fold(0f) { acc, page -> acc + page.height }
+        return ReadingLinePosition(next, (y - curHeight).coerceAtMost(nextHeight), nextHeight)
+    }
+
+    /**
+     * 从 [curPage] 起铺满 [viewportBottom]（相对 curPage 顶的像素）所需的页数。
+     * 短页连续时可超过 3；下一章未就绪时到当前章末为止。
+     */
+    fun visiblePageCount(viewportBottom: Float): Int {
+        var count = 0
+        var y = 0f
+        var page: ScrollPage? = curPage.takeIf { it !== EMPTY_PAGE } ?: return 0
+        while (page != null && count < MAX_VISIBLE_PAGES) {
+            count++
+            y += page.height
+            if (y >= viewportBottom) break
+            page = pageAfter(count)
+        }
+        return count
+    }
+
+    /** 从 [curPage] 起的前 [count] 页（跨章拼接下一章）。 */
+    fun pagesFromCurrent(count: Int): List<ScrollPage> {
+        if (count <= 0) return emptyList()
+        val out = ArrayList<ScrollPage>(count)
+        out += curPage
+        for (i in 1 until count) out += pageAfter(i) ?: break
+        return out
+    }
+
+    /** curPage 之后第 [steps] 页；不可得时 null。 */
+    private fun pageAfter(steps: Int): ScrollPage? {
+        val cur = dataSource.currentChapter ?: return null
+        val idx = pageIndex + steps
+        if (idx <= cur.pages.lastIndex) return cur.pages[idx]
+        val next = dataSource.nextChapter ?: return null
+        return next.pages.getOrNull(idx - cur.pages.size)
+    }
+
     // ── 移动方法 ──
 
     /**
@@ -250,6 +314,9 @@ class ScrollPageFactory(
 
     companion object {
         /** 占位 page（dataSource 加载中 / 越界时返回）。chapterIndex = -1 标识无效。 */
+        /** 单帧最多摆放的页数（防极端空页序列）。 */
+        private const val MAX_VISIBLE_PAGES = 16
+
         val EMPTY_PAGE: ScrollPage = ScrollPage(
             pageIndex = 0,
             lines = emptyList(),

@@ -749,6 +749,7 @@ internal fun drawPageContentVertical(
     val originalContentFeatures = contentPaint.fontFeatureSettings
     val originalTitleFeatures = titlePaint.fontFeatureSettings
     val originalChapterNumFeatures = chapterNumPaint?.fontFeatureSettings
+    val glyphBounds = android.graphics.Rect()
     contentPaint.fontFeatureSettings = "'vert' on, 'vrt2' on"
     titlePaint.fontFeatureSettings = "'vert' on, 'vrt2' on"
     chapterNumPaint?.let { it.fontFeatureSettings = "'vert' on, 'vrt2' on" }
@@ -764,16 +765,29 @@ internal fun drawPageContentVertical(
             }
             val centerX = (line.columnLeftX + line.columnRightX) / 2f
             for (col in line.columns) {
+                if (col is com.morealm.app.domain.render.ImageColumn) {
+                    com.morealm.app.domain.render.ImageCache.get(col.src, (col.end - col.start).toInt())?.let { bitmap ->
+                        canvas.drawBitmap(bitmap, null, android.graphics.RectF(col.start, line.lineTop, col.end, line.lineBottom), null)
+                    }
+                }
                 if (col is TextBaseColumn) {
                     // 字符画在列中心 X。Y 用 col.start + paint.textSize（baseline 偏移近似）。
                     // paint.textSize 对应 ascent 区域，把字符 baseline 落在 col.start + textSize
                     // 大致让字符上半在 col.start 之上、下半在之下，符合视觉重心。
                     val displayGlyph = verticalPresentationGlyph(col.charData)
                     val charWidth = paint.measureText(displayGlyph)
-                    val charX = centerX - charWidth / 2f
+                    var charX = centerX - charWidth / 2f
                     val cellCenterY = (col.start + col.end) / 2f
                     val metrics = paint.fontMetrics
-                    val charY = cellCenterY - (metrics.ascent + metrics.descent) / 2f
+                    var charY = cellCenterY - (metrics.ascent + metrics.descent) / 2f
+                    if (col.charData in VERTICAL_CENTERED_PUNCTUATION) {
+                        // 使用字形墨迹而非 advance 居中，兼容繁体字体的句读偏置。
+                        paint.getTextBounds(displayGlyph, 0, displayGlyph.length, glyphBounds)
+                        if (!glyphBounds.isEmpty) {
+                            charX = centerX - glyphBounds.exactCenterX()
+                            charY = cellCenterY - glyphBounds.exactCenterY()
+                        }
+                    }
                     if (col is TextColumn && col.rotate90) {
                         // Fallback：layout 显式要求物理旋转（tate-chu-yoko 长串等）。
                         canvas.save()
@@ -817,6 +831,8 @@ internal fun drawPageContentVertical(
  * 单字 `drawText` 在部分 Android 字体上不会稳定触发 OpenType 竖排替换，因此对 Unicode
  * 已定义的竖排兼容字形显式映射；正文仍保留原字符，搜索、选择和进度坐标不会变化。
  */
+private val VERTICAL_CENTERED_PUNCTUATION = setOf("，", "。", "、", "：", "；", "！", "？")
+
 internal fun verticalPresentationGlyph(text: String): String = when (text) {
     "，" -> "︐"
     "、" -> "︑"

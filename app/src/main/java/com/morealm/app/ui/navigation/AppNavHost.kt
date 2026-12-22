@@ -31,6 +31,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.navigation.NavController
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
@@ -49,6 +52,7 @@ import com.morealm.app.ui.profile.AppearanceScreen
 import com.morealm.app.ui.profile.BackupExportScreen
 import com.morealm.app.ui.profile.BackupImportScreen
 import com.morealm.app.ui.profile.ProfileScreen
+import com.morealm.app.ui.profile.ThemeSettingsScreen
 import com.morealm.app.ui.profile.RemoteBookScreen
 import com.morealm.app.ui.profile.ReplaceRuleScreen
 import com.morealm.app.ui.profile.ThemeEditorScreen
@@ -124,7 +128,7 @@ fun MoRealmNavHost(
     }
 
     val isFullscreen = currentDestination?.route?.let { route ->
-        route.startsWith("reader") || route == "search" || route == "webdav" || route == "about" || route == "changelog" || route == "contributors" || route == "source_manage" || route == "reading_settings" || route == "rule_color" || route == "font_manager" || route == "bookmarks" || route == "replace_rules" || route == "auto_group_rules" || route == "app_log" || route == "cache_book" || route == "donate" || route == "remote_books" || route == "backup_export" || route == "backup_import" || route == "legado_import" || route == "appearance" || route.startsWith("theme_editor")
+        route.startsWith("profile_") || route.startsWith("reader") || route == "search" || route == "webdav" || route == "about" || route == "changelog" || route == "contributors" || route == "source_manage" || route == "reading_settings" || route == "rule_color" || route == "font_manager" || route == "bookmarks" || route == "replace_rules" || route == "auto_group_rules" || route == "app_log" || route == "cache_book" || route == "donate" || route == "remote_books" || route == "backup_export" || route == "backup_import" || route == "legado_import" || route == "appearance" || route.startsWith("theme_editor")
     } ?: false
 
     // Track whether we're on a main tab (pager) or a detail screen
@@ -212,23 +216,10 @@ fun MoRealmNavHost(
                         }
                     }
                 }
-                val onNavWebDav = remember(navigateFromTab) { { navigateFromTab(BottomTab.Profile, "webdav") } }
-                val onNavAbout = remember(navigateFromTab) { { navigateFromTab(BottomTab.Profile, "about") } }
-                val onNavAppearance = remember(navigateFromTab) { { navigateFromTab(BottomTab.Profile, "appearance") } }
-                val onNavSourceManage = remember(navigateFromTab) { { navigateFromTab(BottomTab.Profile, "source_manage") } }
-                val onNavReadingSettings = remember(navigateFromTab) { { navigateFromTab(BottomTab.Profile, "reading_settings") } }
-                val onNavSearchSettings = remember(navigateFromTab) { { navigateFromTab(BottomTab.Profile, "search_settings") } }
-                val onNavReplaceRules = remember(navigateFromTab) { { navigateFromTab(BottomTab.Profile, "replace_rules") } }
-                val onProfileAutoGroupRules = remember(navigateFromTab) { { navigateFromTab(BottomTab.Profile, "auto_group_rules") } }
+                val onNavProfileSettings: (String) -> Unit = remember(navigateFromTab) {
+                    { route -> navigateFromTab(BottomTab.Profile, route) }
+                }
                 val onShelfAutoGroupRules = remember(navigateFromTab) { { navigateFromTab(BottomTab.Shelf, "auto_group_rules") } }
-                val onNavAppLog = remember(navigateFromTab) { { navigateFromTab(BottomTab.Profile, "app_log") } }
-                val onNavCacheBook = remember(navigateFromTab) { { navigateFromTab(BottomTab.Profile, "cache_book") } }
-                val onNavThemeEditor = remember(navigateFromTab) { { navigateFromTab(BottomTab.Profile, "theme_editor") } }
-                val onNavDonate = remember(navigateFromTab) { { navigateFromTab(BottomTab.Profile, "donate") } }
-                val onNavBackupExport = remember(navigateFromTab) { { navigateFromTab(BottomTab.Profile, "backup_export") } }
-                val onNavBackupImport = remember(navigateFromTab) { { navigateFromTab(BottomTab.Profile, "backup_import") } }
-                val onNavLegacyImport = remember(navigateFromTab) { { navigateFromTab(BottomTab.Profile, "legado_import") } }
-                val onNavBookmarks = remember(navigateFromTab) { { navigateFromTab(BottomTab.Profile, "bookmarks") } }
                 val onNavHttpTtsManage = remember(navigateFromTab) { { navigateFromTab(BottomTab.Listen, "http_tts_manage") } }
                 val onHomeReadingSettings = remember(navigateFromTab) { { navigateFromTab(BottomTab.Home, "reading_settings") } }
                 val onHomeBookmarks = remember(navigateFromTab) { { navigateFromTab(BottomTab.Home, "bookmarks") } }
@@ -378,23 +369,7 @@ fun MoRealmNavHost(
                         )
                         BottomTab.Profile -> ProfileScreen(
                             onOpenReadBook = { navController.navigateToReader(it) },
-                            themeViewModel = themeViewModel,
-                            onNavigateWebDav = onNavWebDav,
-                            onNavigateAbout = onNavAbout,
-                            onNavigateSourceManage = onNavSourceManage,
-                            onNavigateReadingSettings = onNavReadingSettings,
-                            onNavigateSearchSettings = onNavSearchSettings,
-                            onNavigateReplaceRules = onNavReplaceRules,
-                            onNavigateAutoGroupRules = onProfileAutoGroupRules,
-                            onNavigateAppLog = onNavAppLog,
-                            onNavigateCacheBook = onNavCacheBook,
-                            onNavigateThemeEditor = onNavThemeEditor,
-                            onNavigateDonate = onNavDonate,
-                            onNavigateBackupExport = onNavBackupExport,
-                            onNavigateBackupImport = onNavBackupImport,
-                            onNavigateLegacyImport = onNavLegacyImport,
-                            onNavigateBookmarks = onNavBookmarks,
-                            onNavigateAppearance = onNavAppearance,
+                            onNavigateSettings = onNavProfileSettings,
                         )
                                 }
                             }
@@ -452,6 +427,15 @@ fun MoRealmNavHost(
                     onBack = { navController.safePopBackStack() },
                     onNavigateChangelog = { navController.safeNavigate("changelog") },
                     onNavigateContributors = { navController.safeNavigate("contributors") },
+                )
+            }
+
+            // 和主题编辑器共用活动级实例，保留系统主题同步及导入消息的原有作用域。
+            composable("profile_themes") {
+                ThemeSettingsScreen(
+                    themeViewModel = themeViewModel,
+                    onBack = { navController.safePopBackStack() },
+                    onNavigateThemeEditor = { navController.safeNavigate("theme_editor") },
                 )
             }
 
@@ -582,6 +566,22 @@ fun MoRealmNavHost(
                 arguments = listOf(navArgument("bookId") { type = NavType.StringType }),
             ) { entry ->
                 val bookId = entry.arguments?.getString("bookId") ?: return@composable
+                val readerContext = LocalContext.current
+                DisposableEffect(readerContext) {
+                    val activity = readerContext as? android.app.Activity
+                        ?: return@DisposableEffect onDispose {}
+                    val window = activity.window
+                    val controller = WindowCompat.getInsetsController(window, window.decorView)
+                    controller.systemBarsBehavior =
+                        WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                    // 导航手势提示条属于 navigationBars；阅读路由存活期间隐藏，离开后再恢复。
+                    controller.hide(WindowInsetsCompat.Type.navigationBars())
+
+                    onDispose {
+                        WindowCompat.getInsetsController(window, window.decorView)
+                            .show(WindowInsetsCompat.Type.navigationBars())
+                    }
+                }
                 // ── Reader 全屏化：抵消 Scaffold innerPadding ──
                 //
                 // AppNavHost.NavHost 给所有路由统一 Modifier.padding(innerPadding)，

@@ -5,8 +5,16 @@ import android.content.ClipboardManager
 import android.content.Context
 import androidx.annotation.Keep
 import com.morealm.app.core.log.AppLog
+import com.morealm.app.domain.analyzeRule.JsExtensions
 import com.morealm.app.domain.entity.BookSource
-import kotlinx.coroutines.runBlocking
+import org.mozilla.javascript.BaseFunction
+import org.mozilla.javascript.Context as RhinoContext
+import org.mozilla.javascript.Function
+import org.mozilla.javascript.Scriptable
+import org.mozilla.javascript.ScriptableObject
+import org.mozilla.javascript.Wrapper
+import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.EmptyCoroutineContext
 
 /**
  * 登录脚本副绑定 API。注入到登录 JS scope 的 key = `loginExt`，配合通用扩展 `java`
@@ -19,10 +27,10 @@ import kotlinx.coroutines.runBlocking
  * 是 Kotlin `object`（运行时不可继承 / 不可动态加方法），所以没法复刻这一点。
  * 折中方案：
  *  - `loginExt` 是本类实例，登录专属方法都在这里
- *  - [LEGACY_JAVA_COMPAT_PRELUDE] 是一段 prelude JS，在登录脚本执行前跑一遍，通过 JS
- *    原型链把 `loginExt` 的方法合并到 `java` 上（不改原始 `java` / JsExtensions）。
- *    效果：参照实现脚本 `java.upLoginData(...)` 零改动跑通；同时 `java.ajax(...)` 之类
- *    的通用扩展继续走原型链 fallback 到 JsExtensions。
+ *  - [createJavaBridge] 在宿主侧建立一个 Rhino 对象：登录专属方法是 own properties，
+ *    通用请求/编码方法通过 prototype 回退到 `JsExtensions`。这样兼容参照实现的
+ *    `java.upLoginData(...)`，同时避免用 JS `for...in` 枚举 Java 对象；后者在 Rhino
+ *    的 NativeJavaObject/ExternalScriptable 组合下可能进入反射或原型链递归。
  *
  * 桥接路径
  * --------
@@ -40,23 +48,23 @@ class SourceLoginScriptApi(
     private val onUpUiData: (Map<String, String>) -> Unit = {},
     /** 脚本调 `loginExt.reLoginView()` 时回调，UI 层重建表单（true = 增量，false = 全量）。 */
     private val onReUiView: (Boolean) -> Unit = {},
+    /** Context of the ViewModel job that owns this login script. */
+    private val scriptCoroutineContext: CoroutineContext = EmptyCoroutineContext,
 ) {
     /**
      * 增量更新表单字段。脚本：`loginExt.upLoginData({ "captcha": "data:image/png;base64,..." })`
      *
      * 入参类型 [Any] 是为了容纳 Rhino 把 JS 对象映射回的多种 Java 类型（NativeObject / 普通
-     * Map / NativeJavaObject 包装）。只在确实是 Map<*,*> 时取值，否则静默忽略防止脚本传错
-     * 类型炸掉登录流程。
+     * Map / NativeJavaObject 包装）。脚本对象会按 own properties 转成字符串 map，传入其他
+     * 类型时静默忽略，避免脚本传错类型炸掉登录流程。
      */
     fun upLoginData(data: Any?) {
-        if (data !is Map<*, *>) return
-        val converted = HashMap<String, String>(data.size)
-        for ((k, v) in data) {
-            if (k == null || v == null) continue
-            converted[k.toString()] = v.toString()
-        }
+        val converted = data.toStringMap() ?: return
         if (converted.isNotEmpty()) onUpUiData(converted)
     }
+
+    /** 旧书源中也有把回调命名为 upUiData 的写法，保留别名。 */
+    fun upUiData(data: Any?) = upLoginData(data)
 
     /**
      * 强制 UI 重建。`deltaUp = true` 表示增量重建（仅替换变化的 row），false 表示全量重建。
@@ -113,6 +121,7 @@ class SourceLoginScriptApi(
                 preloadJs = preloadJs,
                 sourceKey = source.getKey(),
                 title = "登录 ${source.bookSourceName}",
+                coroutineContext = scriptCoroutineContext,
             )
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
@@ -150,6 +159,56 @@ class SourceLoginScriptApi(
         AppLog.warn("LoginApi", "clearTtsCache: HttpTTS 暂不支持")
     }
 
+    /**
+     * 在宿主侧构造登录脚本使用的 `java` 对象。
+     *
+     * [loginApi] 本身由 Rhino 包装成 NativeJavaObject；把它的方法直接挂到一个
+     * NativeObject 上不会触碰 bindings 的原型链。通用方法使用独立的 Java 包装对象作为
+     * prototype，避免旧版 prelude 中 `for (var k in java)` 对 NativeJavaObject 做枚举。
+     */
+    fun createJavaBridge(scope: Scriptable, genericJava: Any = JsExtensions): Scriptable {
+        RhinoContext.enter()
+        try {
+            val bridge = org.mozilla.javascript.NativeObject()
+            bridge.parentScope = ScriptableObject.getTopLevelScope(scope)
+
+            val generic = RhinoContext.javaToJS(genericJava, scope)
+            if (generic is Scriptable) {
+                bridge.prototype = generic
+            }
+
+            val loginObject = RhinoContext.javaToJS(this, scope)
+            if (loginObject is Scriptable) {
+                val topLevel = ScriptableObject.getTopLevelScope(scope)
+                for (name in LOGIN_METHOD_NAMES) {
+                    val value = loginObject.get(name, loginObject)
+                    if (value is Function) {
+                        // NativeJavaMethod dispatches against its original wrapper. Do not
+                        // copy it directly: a direct property call would provide `bridge` as
+                        // thisObj, which can make Rhino report an incompatible receiver.
+                        val forwarding = object : BaseFunction() {
+                            override fun call(
+                                cx: org.mozilla.javascript.Context,
+                                ignoredScope: Scriptable,
+                                ignoredThisObj: Scriptable,
+                                args: Array<Any>,
+                            ): Any {
+                                return value.call(cx, topLevel, loginObject, args)
+                                    ?: RhinoContext.getUndefinedValue()
+                            }
+                        }
+                        forwarding.parentScope = topLevel
+                        forwarding.prototype = ScriptableObject.getFunctionPrototype(topLevel)
+                        bridge.put(name, bridge, forwarding)
+                    }
+                }
+            }
+            return bridge
+        } finally {
+            RhinoContext.exit()
+        }
+    }
+
     companion object {
         /**
          * 兼容参照实现原生脚本：`java.upLoginData(...)` / `java.reLoginView(...)` /
@@ -169,15 +228,66 @@ class SourceLoginScriptApi(
             "(function(){" +
                 "if(typeof loginExt==='undefined'||loginExt==null)return;" +
                 "var _orig=java;" +
-                "var names=['upLoginData','reLoginView','copyText','showBrowser'," +
+                "var names=['upLoginData','upUiData','reLoginView','copyText','showBrowser'," +
                 "'refreshBookInfo','refreshBookToc','refreshContent','refreshExplore'," +
                 "'clearTtsCache'];" +
-                "var proxy={};" +
-                "for(var k in _orig){try{proxy[k]=_orig[k];}catch(e){}}" +
+                "var proxy=Object.create(_orig);" +
                 "for(var i=0;i<names.length;i++){(function(n){" +
                 "proxy[n]=function(){return loginExt[n].apply(loginExt,arguments);};" +
                 "})(names[i]);}" +
                 "java=proxy;" +
             "})();\n"
+
+        private val LOGIN_METHOD_NAMES = arrayOf(
+            "upLoginData",
+            "upUiData",
+            "reLoginView",
+            "copyText",
+            "showBrowser",
+            "refreshBookInfo",
+            "refreshBookToc",
+            "refreshContent",
+            "refreshExplore",
+            "clearTtsCache",
+        )
     }
+}
+
+/** Convert Rhino NativeObject/Scriptable arguments as well as ordinary Java maps. */
+private fun Any?.toStringMap(): Map<String, String>? {
+    val value = when (this) {
+        is Wrapper -> unwrap().takeIf { it !== this }
+        else -> this
+    }
+    return when (value) {
+        is Map<*, *> -> {
+            val result = LinkedHashMap<String, String>()
+            for ((key, item) in value) {
+                if (key != null && item != null) {
+                    result[key.toString()] = item.toScriptString()
+                }
+            }
+            result
+        }
+        is Scriptable -> {
+            val result = LinkedHashMap<String, String>()
+            for (id in value.ids) {
+                val key = id.toString()
+                val item = value.get(key, value)
+                if (item !== Scriptable.NOT_FOUND && item != null) {
+                    result[key] = item.toScriptString()
+                }
+            }
+            result
+        }
+        else -> null
+    }
+}
+
+/** Preserve JavaScript string semantics (for example String(3) is "3", not "3.0"). */
+private fun Any?.toScriptString(): String {
+    val value = this ?: return ""
+    return runCatching {
+        RhinoContext.getCurrentContext()?.let { RhinoContext.toString(value) } ?: value.toString()
+    }.getOrDefault(value.toString())
 }

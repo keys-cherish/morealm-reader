@@ -117,7 +117,7 @@
 
 ## 系统要求
 
-- **Android 8.0 (API 26)** 及以上
+- **Android 5.0 (API 21)** 及以上
 - **JDK 17**（构建时）
 - **Gradle 8.x**（项目自带 wrapper，无需手动装）
 
@@ -125,9 +125,12 @@
 
 ## 构建
 
+EPUB 引擎是独立依赖，源码不随主仓公开。构建前请按 [完整构建说明](docs/building.md) 获取访问权限和固定版本。
+
 ```bash
-git clone https://github.com/keys-cherish/morealm-reader.git
+git clone --branch dev https://github.com/keys-cherish/morealm-reader.git
 cd morealm-reader
+python scripts/bootstrap_epub.py --repository "$EPUB_LIB_REPOSITORY"
 
 # Debug
 ./gradlew assembleDebug          # macOS / Linux

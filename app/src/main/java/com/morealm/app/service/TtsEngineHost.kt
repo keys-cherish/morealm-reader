@@ -26,6 +26,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.TimeoutCancellationException
 
 /**
  * Lives inside [TtsService] and owns the entire TTS reading state:
@@ -453,6 +454,7 @@ class TtsEngineHost(
             is TtsEventBus.Command.SetVoice -> setVoice(cmd.voiceName)
             is TtsEventBus.Command.SetSkipPattern -> setSkipPattern(cmd.pattern)
             is TtsEventBus.Command.SetSleepMinutes -> setSleepMinutes(cmd.minutes)
+            is TtsEventBus.Command.AddSleepMinutes -> addSleepMinutes(cmd.minutes)
             is TtsEventBus.Command.SpeakOneShot -> speakOneShot(cmd.text)
             is TtsEventBus.Command.RebindSystemEngine -> rebindSystemEngine(cmd.pkg)
             is TtsEventBus.Command.StopService -> {
@@ -1130,7 +1132,23 @@ class TtsEngineHost(
         val targetIdx = curIdx + direction
         if (targetIdx < 0) return false
         AppLog.info("TtsHost", "hostSwitchChapter: bookId=$bookId target=$targetIdx (dir=$direction)")
-        val loaded = chapterContentLoader.loadForTts(bookId, targetIdx)
+        val loaded = try {
+            chapterContentLoader.loadForTts(bookId, targetIdx)
+        } catch (timeout: TimeoutCancellationException) {
+            // The loader deliberately rethrows timeout/cancellation so the
+            // service does not mistake an interrupted fetch for empty text.
+            // A timeout is recoverable at the chapter boundary: report it and
+            // let the caller stop cleanly; a real parent cancellation still
+            // propagates because it is not caught here.
+            AppLog.warn(
+                "TtsHost",
+                "hostSwitchChapter: load timed out bookId=$bookId target=$targetIdx: ${timeout.message}",
+            )
+            TtsEventBus.sendEvent(
+                TtsEventBus.Event.Error("下一章节加载超时，请稍后重试", canOpenSettings = false),
+            )
+            return false
+        }
         if (loaded == null) {
             AppLog.warn(
                 "TtsHost",
@@ -1651,6 +1669,18 @@ class TtsEngineHost(
                 TtsEventBus.sendCommand(TtsEventBus.Command.StopService)
             }
         }
+    }
+
+    /** Notification +10 action, owned by the service so it survives ViewModel teardown. */
+    private fun addSleepMinutes(delta: Int) {
+        if (delta <= 0) return
+        val next = when {
+            sleepRemainingMinutes >= 180 -> 0
+            sleepRemainingMinutes <= 0 -> delta.coerceAtMost(180)
+            else -> (sleepRemainingMinutes + delta).coerceAtMost(180)
+        }
+        AppLog.info("TtsHost", "Sleep timer: $sleepRemainingMinutes → $next minutes (delta=$delta)")
+        setSleepMinutes(next)
     }
 
     private fun speakOneShot(text: String) {

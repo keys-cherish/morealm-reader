@@ -10,9 +10,47 @@ import android.graphics.Rect
 import android.graphics.RectF
 import com.morealm.app.domain.render.ImageCache
 import com.morealm.epub.render.ScrollLine
+import com.morealm.epub.render.ScrollLineCell
+import com.morealm.epub.render.TextRun
 import com.morealm.app.ui.reader.renderer.adaptAuthoredBlockDecorForReaderBg
 import com.morealm.epub.compat.BlockStyle
 import com.morealm.epub.layout.BoxGeometry
+
+/** 先铺完同行所有父格，再画浮动子表。负外距允许框跨过分隔线，不能被后一格盖住。 */
+internal fun drawTableDecorations(
+    canvas: Canvas,
+    cells: List<ScrollLineCell>,
+    rowTop: Float,
+    fontScale: Float,
+    readerBgArgb: Int,
+) {
+    for (cell in cells) {
+        val style = cell.boxStyle ?: continue
+        val top = rowTop + cell.contentTop + cell.decorationTopOffsetY
+        drawBoxDecorations(
+            canvas, style, cell.contentLeft, top, cell.contentLeft + cell.decorationWidth,
+            top + cell.decorationHeight, fontScale, readerBgArgb, cell.borderDashPhasePx,
+        )
+    }
+    for (cell in cells) for (box in cell.nestedBoxes) {
+        val left = cell.contentLeft + cell.paddingLeft + box.left
+        val top = rowTop + cell.contentTop + cell.paddingTop + cell.contentOffsetY + box.top
+        drawBoxDecorations(canvas, box.style, left, top, left + box.width, top + box.height, fontScale, readerBgArgb)
+    }
+}
+
+/** 前景对比度用文字实际所在盒子的原始底色，不对已经适配过的颜色再做一次夜间映射。 */
+internal fun ScrollLineCell.surfaceFor(run: TextRun): Int? {
+    run.inlineBgArgb?.let { return it }
+    val x = run.cellLocalX + run.width / 2f
+    val y = run.cellLocalY + run.baseline
+    for (box in nestedBoxes) {
+        if (x >= box.left && x < box.left + box.width && y >= box.top && y < box.top + box.height) {
+            box.style.backgroundColor?.let { return it }
+        }
+    }
+    return boxStyle?.backgroundColor
+}
 
 /**
  * **2026-05-28 Container box group 绘制** —— 给一页内所有连续同 [ScrollLine.boxGroupId] 的

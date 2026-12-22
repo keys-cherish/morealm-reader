@@ -94,24 +94,22 @@ class DefaultCoverStorage @Inject constructor(
             if (scaled !== sampled) sampled.recycle()
 
             // Step 5: 原子写入
-            val tmp = File(targetFile.parentFile, targetFile.name + ".tmp")
-            FileOutputStream(tmp).use { os ->
-                @Suppress("DEPRECATION")
-                val format = if (android.os.Build.VERSION.SDK_INT >= 30) {
-                    Bitmap.CompressFormat.WEBP_LOSSY
-                } else {
-                    Bitmap.CompressFormat.WEBP
+            val tmp = File.createTempFile("cover-", ".tmp", targetFile.parentFile)
+            try {
+                FileOutputStream(tmp).use { os ->
+                    @Suppress("DEPRECATION")
+                    val format = if (android.os.Build.VERSION.SDK_INT >= 30) {
+                        Bitmap.CompressFormat.WEBP_LOSSY
+                    } else {
+                        Bitmap.CompressFormat.WEBP
+                    }
+                    if (!scaled.compress(format, WEBP_QUALITY, os)) return@withContext null
                 }
-                scaled.compress(format, WEBP_QUALITY, os)
-                os.flush()
-            }
-            scaled.recycle()
-
-            if (targetFile.exists()) targetFile.delete()
-            if (!tmp.renameTo(targetFile)) {
-                AppLog.error(TAG, "rename tmp → target failed: $tmp -> $targetFile")
+                // 同目录原子替换。编码或重命名失败时，保留原封面。
+                if (!tmp.renameTo(targetFile)) return@withContext null
+            } finally {
+                scaled.recycle()
                 tmp.delete()
-                return@withContext null
             }
 
             val resultUri = Uri.fromFile(targetFile).toString()
@@ -123,7 +121,9 @@ class DefaultCoverStorage @Inject constructor(
                     " size=${targetFile.length()}B → $resultUri",
             )
             resultUri
-        } catch (e: Throwable) {
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
             AppLog.error(TAG, "saveCover failed: ${e.message}", e)
             null
         }

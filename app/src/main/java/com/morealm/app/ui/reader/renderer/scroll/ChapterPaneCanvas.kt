@@ -601,23 +601,8 @@ private fun drawCellsRow(
     val baseSize = basePaint.textSize
     val fontScale = baseSize / 16f
     var atomStartCp = line.firstChapterPos
+    drawTableDecorations(canvas, cells, pageOffsetY + line.lineTop, fontScale, readerBgArgb)
     for (cell in cells) {
-        // SCROLL 与 PAGE 必须消费同一份 cell border box；否则同一本书两种翻页模式几何不同。
-        cell.boxStyle?.let { style ->
-            val decorationTop = pageOffsetY + line.lineTop + cell.contentTop +
-                cell.decorationTopOffsetY
-            drawBoxDecorations(
-                canvas = canvas,
-                style = style,
-                rectLeft = cell.contentLeft,
-                rectTop = decorationTop,
-                rectRight = cell.contentLeft + cell.decorationWidth,
-                rectBottom = decorationTop + cell.decorationHeight,
-                fontSizeScale = fontScale,
-                readerBgArgb = readerBgArgb,
-                dashPhasePx = cell.borderDashPhasePx,
-            )
-        }
         for (atom in cell.atoms) {
             when (atom) {
                 is com.morealm.epub.render.TextRun -> {
@@ -645,7 +630,7 @@ private fun drawCellsRow(
                         if (hasOverride) {
                             var cx = textX
                             val baseColor = atom.colorArgb?.let {
-                                adaptAuthoredForegroundForReaderBg(it, readerBgArgb, atom.inlineBgArgb)
+                                adaptAuthoredForegroundForReaderBg(it, readerBgArgb, cell.surfaceFor(atom))
                             } ?: defaultColor
                             for (ci in atom.text.indices) {
                                 val cp = atomStartCp + ci
@@ -661,7 +646,7 @@ private fun drawCellsRow(
                                 basePaint.color = adaptAuthoredForegroundForReaderBg(
                                     atom.colorArgb!!,
                                     readerBgArgb,
-                                    atom.inlineBgArgb,
+                                    cell.surfaceFor(atom),
                                 )
                             }
                             canvas.drawText(atom.text, textX, effectiveBaselineY, basePaint)

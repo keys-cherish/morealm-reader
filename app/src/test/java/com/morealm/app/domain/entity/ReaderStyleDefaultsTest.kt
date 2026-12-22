@@ -15,7 +15,7 @@ class ReaderStyleDefaultsTest {
         assertEquals(0f, default.letterSpacing, 0f)
         assertEquals(1.4f, default.lineHeight, 0f)
         assertTrue(default.isBuiltin)
-        assertEquals(3, ReaderStyle.PRESET_VERSION)
+        assertEquals(4, ReaderStyle.PRESET_VERSION)
     }
 
     @Test

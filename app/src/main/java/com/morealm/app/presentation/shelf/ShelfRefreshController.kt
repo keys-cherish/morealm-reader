@@ -180,18 +180,22 @@ class ShelfRefreshController @Inject constructor(
             tocUrl = book.tocUrl?.takeIf { it.isNotBlank() } ?: book.bookUrl
         }
 
-        val toc = WebBook.getChapterListAwait(
+        val tocResults = WebBook.getChapterListAwait(
             bookSource = source,
             bookUrl = book.bookUrl,
             tocUrl = tocUrl,
-        ).mapIndexed { index, chapter ->
+            book = book,
+        )
+        val toc = tocResults.mapIndexed { index, chapter ->
             BookChapter(
                 id = "${book.id}_$index",
                 bookId = book.id,
                 index = index,
                 title = chapter.title,
                 url = chapter.url,
+                nextUrl = tocResults.getOrNull(index + 1)?.url,
                 isVolume = chapter.isVolume,
+                variable = chapter.variable,
             )
         }
         if (toc.isEmpty()) error("书源没有解析到章节目录")

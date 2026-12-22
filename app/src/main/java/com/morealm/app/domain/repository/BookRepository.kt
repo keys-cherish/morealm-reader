@@ -81,6 +81,19 @@ class BookRepository @Inject constructor(
 
     suspend fun update(book: Book) = bookDao.update(book)
 
+    suspend fun updateLocalDetails(id: String, title: String, author: String): Boolean =
+        title.isNotBlank() && bookDao.updateLocalDetails(id, title.trim(), author.trim()) == 1
+
+    suspend fun replaceCover(id: String, expected: String?, cover: String?): Boolean =
+        bookDao.replaceCover(id, expected, cover) == 1
+
+    suspend fun changeFolder(book: Book, target: String?): Boolean =
+        bookDao.changeFolder(book.id, book.folderId, target) == 1
+
+    suspend fun togglePinned(id: String) = bookDao.togglePinned(id)
+
+    suspend fun removeWithSnapshot(ids: Set<String>): List<Book> = bookDao.removeWithSnapshot(ids.toList())
+
     /** 显式加入 / 移出书架（只翻 inBookshelf 标志，不动其它字段）。 */
     suspend fun setInBookshelf(id: String, inShelf: Boolean) = bookDao.setInBookshelf(id, inShelf)
 
@@ -115,12 +128,21 @@ class BookRepository @Inject constructor(
 
     suspend fun getAllBooksSync(): List<Book> = bookDao.getAllBooksSync()
 
+    suspend fun updateExtrasIfUnchanged(id: String, expectedExtras: String, extras: String): Int =
+        bookDao.updateExtrasIfUnchanged(id, expectedExtras, extras)
+
+    suspend fun mergeRemoteProgress(id: String, chapter: Int, position: Int, progress: Float, updatedAt: Long): Int =
+        bookDao.mergeRemoteProgress(id, chapter, position, progress, updatedAt)
+
+    suspend fun fillExternalMetadata(id: String, fallbackTitle: String, title: String, author: String,
+        description: String, kind: String, coverUrl: String?, isComic: Boolean) =
+        bookDao.fillExternalMetadata(id, fallbackTitle, title, author, description, kind, coverUrl, isComic)
+
     // Groups
     suspend fun insertGroup(group: BookGroup) = groupDao.insert(group)
 
     suspend fun deleteFolder(folderId: String) {
-        bookDao.deleteByFolderId(folderId)
-        groupDao.deleteById(folderId)
+        groupDao.deleteTree(folderId)
     }
 
     // Chapters
@@ -145,6 +167,9 @@ class BookRepository @Inject constructor(
         chapterDao.deleteByBookId(bookId)
         chapterDao.insertAll(chapters)
     }
+
+    /** Persist source-rule variables written while evaluating one chapter. */
+    suspend fun updateChapter(chapter: BookChapter) = chapterDao.update(chapter)
 
     // Progress
     suspend fun getProgress(bookId: String): ReadProgress? =

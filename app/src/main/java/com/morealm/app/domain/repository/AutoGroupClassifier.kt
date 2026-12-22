@@ -100,7 +100,7 @@ class AutoGroupClassifier @Inject constructor(
             ?: return null
         // Match either by direct id (USER tags map 1:1 to groups) or by
         // tag-named auto-folder ("auto:builtin:玄幻" / name-equality).
-        return groups.firstOrNull { it.id == resolved.tagId }
-            ?: groups.firstOrNull { it.id == "auto:${resolved.tagId}" }
+        return groups.firstOrNull { it.shelfGroupId == null && it.id == resolved.tagId }
+            ?: groups.firstOrNull { it.shelfGroupId == null && it.id == "auto:${resolved.tagId}" }
     }
 }

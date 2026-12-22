@@ -22,6 +22,7 @@ import javax.inject.Inject
 class WebDavViewModel @Inject constructor(
     private val prefs: AppPreferences,
     private val backupRepo: BackupRepository,
+    private val progressSync: com.morealm.app.domain.sync.WebDavBookProgressSync,
     /**
      * 进程级 scope —— 用于 [webDavBackup] / [webDavRestore] 等「启动后必须跑完」
      * 的协程。WebDavScreen 在恢复确认对话框点完确认后，用户很可能立即按返回退
@@ -60,7 +61,29 @@ class WebDavViewModel @Inject constructor(
     // ── WebDav settings (write) ──
     fun setWebDavDir(dir: String) = viewModelScope.launch(Dispatchers.IO) { prefs.setWebDavDir(dir) }
     fun setWebDavDeviceName(name: String) = viewModelScope.launch(Dispatchers.IO) { prefs.setWebDavDeviceName(name) }
-    fun setSyncBookProgress(enabled: Boolean) = viewModelScope.launch(Dispatchers.IO) { prefs.setSyncBookProgress(enabled) }
+    fun setSyncBookProgress(enabled: Boolean) = viewModelScope.launch(Dispatchers.IO) {
+        prefs.setSyncBookProgress(enabled)
+        if (enabled) pullProgress()
+    }
+
+    fun pullProgressNow() = viewModelScope.launch(Dispatchers.IO) { pullProgress() }
+
+    private suspend fun pullProgress() {
+        if (!prefs.syncBookProgress.first()) {
+            _webDavStatus.value = "请先开启同步阅读进度"
+            return
+        }
+        if (prefs.webDavUrl.first().isBlank()) {
+            _webDavStatus.value = "请先配置 WebDAV 服务器"
+            return
+        }
+        _webDavStatus.value = "正在匹配本地书籍并拉取进度…"
+        try {
+            val count = progressSync.downloadAll()
+            _webDavStatus.value = "阅读进度拉取完成，更新 $count 本书"
+        } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+        catch (e: Exception) { _webDavStatus.value = "阅读进度拉取失败：${e.localizedMessage}" }
+    }
     fun setOnlyLatestBackup(enabled: Boolean) = viewModelScope.launch(Dispatchers.IO) { prefs.setOnlyLatestBackup(enabled) }
     fun setIgnoreLocalBook(enabled: Boolean) = viewModelScope.launch(Dispatchers.IO) { prefs.setIgnoreLocalBook(enabled) }
     fun setIgnoreReadConfig(enabled: Boolean) = viewModelScope.launch(Dispatchers.IO) { prefs.setIgnoreReadConfig(enabled) }

@@ -28,6 +28,20 @@ class NightAuthoredColorAdaptTest {
     }
 
     @Test
+    fun `nested neutral cell backgrounds stay distinct from their row at night`() {
+        val grays = listOf(0xFF676767, 0xFF8A8A8A, 0xFFB2B2B2, 0xFFD4D4D4).map { it.toInt() }
+        val surfaces = grays.map { adaptDecorationBgForReaderBg(it, nightBackground) }
+        assertTrue(surfaces.zipWithNext().all { (a, b) -> ColorUtils.calculateContrast(a, b) >= 1.2 })
+        assertTrue(ColorUtils.calculateContrast(surfaces.first(), surfaces.last()) >= 2.0)
+        for ((gray, surface) in grays.zip(surfaces)) {
+            val text = adaptAuthoredForegroundForReaderBg(0xFFFFFFFF.toInt(), nightBackground, gray)
+            assertTrue(ColorUtils.calculateContrast(text, surface) >= 4.5)
+            assertEquals(gray, adaptDecorationBgForReaderBg(gray, 0xFFF1EDE0.toInt()))
+        }
+        assertEquals(0x78, adaptDecorationBgForReaderBg(0x788A8A8A, nightBackground) ushr 24)
+    }
+
+    @Test
     fun `bright authored accents become restrained without losing hue role`() {
         for (authored in listOf(0xFF01AAEB.toInt(), 0xFFE4006F.toInt())) {
             val before = FloatArray(3).also { ColorUtils.colorToHSL(authored, it) }

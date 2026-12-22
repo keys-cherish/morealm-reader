@@ -10,6 +10,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.viewinterop.AndroidView
 import com.morealm.app.core.log.AppLog
 import com.morealm.app.domain.render.layout.ScrollPageFactory
@@ -106,8 +108,10 @@ fun SimulationPageTransition(
         }
     }
 
+    // 首次 update 早于 View 布局，宽高为零时必须在真实尺寸到达后再请求正文。
+    var viewport by remember { mutableStateOf(IntSize.Zero) }
     AndroidView(
-        modifier = modifier.fillMaxSize(),
+        modifier = modifier.fillMaxSize().onSizeChanged { viewport = it },
         factory = { context ->
             AppLog.debug(
                 "SimPageTransition",
@@ -178,8 +182,8 @@ fun SimulationPageTransition(
             view.onTapWhileGated = onDismissPopup
 
             // ── idle bitmap（每次重组都尝试写入；dedupe 由 view 内部按 key 处理）──
-            val w = view.width
-            val h = view.height
+            val w = viewport.width
+            val h = viewport.height
             val pgIdx = pageFactory.pageIndex
             val curPage = pageFactory.curPage
             if (w > 0 && h > 0 && curPage.chapterIndex >= 0) {

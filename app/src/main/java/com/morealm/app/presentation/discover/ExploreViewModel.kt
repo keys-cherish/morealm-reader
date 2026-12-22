@@ -1,14 +1,19 @@
 package com.morealm.app.presentation.discover
 
+import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.morealm.app.core.log.AppLog
 import com.morealm.app.domain.db.ExploreSourcePart
 import com.morealm.app.domain.entity.rule.ExploreKind
 import com.morealm.app.domain.repository.SourceRepository
+import com.morealm.app.domain.source.BookSourceExplore
 import com.morealm.app.domain.source.clearExploreKindsCache
+import com.morealm.app.domain.source.executeExploreAction
 import com.morealm.app.domain.source.exploreKinds
 import dagger.hilt.android.lifecycle.HiltViewModel
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -16,6 +21,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
@@ -33,6 +39,7 @@ import javax.inject.Inject
  */
 @HiltViewModel
 class ExploreViewModel @Inject constructor(
+    @ApplicationContext private val appContext: Context,
     private val sourceRepository: SourceRepository,
 ) : ViewModel() {
 
@@ -41,6 +48,10 @@ class ExploreViewModel @Inject constructor(
         val sourceUrl: String,
         val kinds: List<ExploreKind> = emptyList(),
         val loading: Boolean = true,
+        /** Values for text/select/toggle controls, keyed by ExploreKind.title. */
+        val controlValues: Map<String, String> = emptyMap(),
+        val runningAction: String? = null,
+        val actionError: String? = null,
     )
 
     private val groupSplitRegex = Regex("[,;，；]")
@@ -89,6 +100,18 @@ class ExploreViewModel @Inject constructor(
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     private var kindsJob: Job? = null
+    private var actionJob: Job? = null
+
+    init {
+        // Removing/disabling the expanded source must cancel its pending JS
+        // action before the row disappears from the list.
+        viewModelScope.launch {
+            allSources.collectLatest { available ->
+                val expandedUrl = _expanded.value?.sourceUrl ?: return@collectLatest
+                if (available.none { it.bookSourceUrl == expandedUrl }) collapse()
+            }
+        }
+    }
 
     fun setSearchQuery(query: String) {
         _searchQuery.value = query
@@ -109,6 +132,7 @@ class ExploreViewModel @Inject constructor(
 
     fun collapse() {
         kindsJob?.cancel()
+        actionJob?.cancel()
         _expanded.value = null
     }
 
@@ -132,8 +156,89 @@ class ExploreViewModel @Inject constructor(
         }
     }
 
+    /** Update a control value without executing its action. */
+    fun updateControlValue(sourceUrl: String, kind: ExploreKind, value: String) {
+        val current = _expanded.value ?: return
+        if (current.sourceUrl != sourceUrl || kind.title.isBlank()) return
+        val values = current.controlValues + (kind.title to value)
+        _expanded.value = current.copy(controlValues = values, actionError = null)
+        viewModelScope.launch(Dispatchers.IO) {
+            sourceRepository.getByUrl(sourceUrl)?.let { source ->
+                val infoMap = BookSourceExplore.infoMap(source)
+                infoMap[kind.title] = value
+                // A text field may not have an action at all; save its value so
+                // reopening the source keeps the same filter.
+                if (kind.actionScript().isNullOrBlank()) BookSourceExplore.saveInfoMap(source, infoMap)
+            }
+        }
+    }
+
+    /**
+     * Run a control action after an explicit user event. A new action cancels
+     * the previous one; a cancelled script never updates the visible source.
+     */
+    fun triggerAction(sourceUrl: String, kind: ExploreKind, value: String? = null) {
+        val current = _expanded.value ?: return
+        val action = kind.actionScript() ?: return
+        if (current.sourceUrl != sourceUrl) return
+        if (kind.title.isNotBlank() && value != null) {
+            updateControlValue(sourceUrl, kind, value)
+        }
+        actionJob?.cancel()
+        _expanded.value = (_expanded.value ?: current).copy(
+            runningAction = kind.title.ifBlank { action },
+            actionError = null,
+        )
+        actionJob = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val source = sourceRepository.getByUrl(sourceUrl)
+                    ?: throw IllegalStateException("书源不存在，可能已被删除")
+                val infoMap = BookSourceExplore.infoMap(source)
+                if (kind.title.isNotBlank() && value != null) infoMap[kind.title] = value
+                source.executeExploreAction(
+                    action = action,
+                    values = infoMap,
+                    loginApi = com.morealm.app.domain.source.SourceLoginScriptApi(
+                        ctx = appContext,
+                        source = source,
+                        scriptCoroutineContext = kotlinx.coroutines.currentCoroutineContext(),
+                    ),
+                )
+                // Actions commonly update source variables or return a new
+                // category list. The expanded row must observe that result.
+                source.clearExploreKindsCache()
+                val kinds = source.exploreKinds()
+                val values = mergeControlValues(kinds, infoMap)
+                if (_expanded.value?.sourceUrl == sourceUrl) {
+                    _expanded.value = ExpandedSource(
+                        sourceUrl = sourceUrl,
+                        kinds = kinds,
+                        loading = false,
+                        controlValues = values,
+                    )
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Throwable) {
+                AppLog.warn("Explore", "action failed for $sourceUrl: ${error.message}")
+                if (_expanded.value?.sourceUrl == sourceUrl) {
+                    _expanded.value = (_expanded.value ?: current).copy(
+                        runningAction = null,
+                        actionError = error.message ?: "操作失败",
+                    )
+                }
+            }
+        }
+    }
+
+    /** Clear an action error without changing the current controls. */
+    fun clearActionError() {
+        _expanded.value = _expanded.value?.copy(actionError = null)
+    }
+
     private fun loadKinds(sourceUrl: String, clearCacheFirst: Boolean = false) {
         kindsJob?.cancel()
+        actionJob?.cancel()
         _expanded.value = ExpandedSource(sourceUrl = sourceUrl, loading = true)
         kindsJob = viewModelScope.launch(Dispatchers.IO) {
             val kinds = try {
@@ -144,14 +249,44 @@ class ExploreViewModel @Inject constructor(
                     if (clearCacheFirst) source.clearExploreKindsCache()
                     source.exploreKinds()
                 }
-            } catch (e: Exception) {
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
                 AppLog.warn("Explore", "load kinds failed for $sourceUrl: ${e.message}")
                 emptyList()
             }
             // 用户可能在加载期间切换到别的源；只有仍展开同一源时才回填。
             if (_expanded.value?.sourceUrl == sourceUrl) {
-                _expanded.value = ExpandedSource(sourceUrl = sourceUrl, kinds = kinds, loading = false)
+                val source = sourceRepository.getByUrl(sourceUrl)
+                val infoMap = source?.let { BookSourceExplore.infoMap(it) }
+                _expanded.value = ExpandedSource(
+                    sourceUrl = sourceUrl,
+                    kinds = kinds,
+                    loading = false,
+                    controlValues = if (infoMap == null) emptyMap() else mergeControlValues(kinds, infoMap),
+                )
             }
+        }
+    }
+
+    private fun mergeControlValues(
+        kinds: List<ExploreKind>,
+        infoMap: MutableMap<String, String>,
+    ): Map<String, String> = buildMap {
+        kinds.forEach { kind ->
+            val type = kind.normalizedType()
+            if (kind.title.isBlank() || type == ExploreKind.Type.URL || type == ExploreKind.Type.BUTTON) {
+                return@forEach
+            }
+            val options = kind.chars.orEmpty().filterNotNull()
+            val value = infoMap[kind.title]
+                ?: kind.default
+                ?: options.firstOrNull()
+                ?: ""
+            if (!infoMap.containsKey(kind.title) && value.isNotEmpty()) {
+                infoMap[kind.title] = value
+            }
+            put(kind.title, value)
         }
     }
 }

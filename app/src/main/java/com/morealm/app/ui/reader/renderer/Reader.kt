@@ -110,6 +110,8 @@ fun Reader(
     lineHeight: Float = 1.8f,
     typeface: Typeface = Typeface.SERIF,
     paddingHorizontal: Int = 24,
+    paddingLeft: Int = paddingHorizontal,
+    paddingRight: Int = paddingHorizontal,
     paddingVertical: Int = 24,
     /**
      * 顶部边距（dp，独立于 [paddingVertical]）。null 时回落到 [paddingVertical]，向后兼容。
@@ -333,7 +335,8 @@ fun Reader(
     val cutoutTop = with(density) { cutoutPadding.calculateTopPadding().toPx().toInt() }
     val cutoutBottom = with(density) { cutoutPadding.calculateBottomPadding().toPx().toInt() }
 
-    val padHPx = with(density) { paddingHorizontal.dp.toPx().toInt() }
+    val padLeftPx = with(density) { paddingLeft.dp.toPx().toInt() }
+    val padRightPx = with(density) { paddingRight.dp.toPx().toInt() }
     // 顶/底独立计算；caller 不传时回落到 paddingVertical（向后兼容老调用方）。
     val padTopPx = with(density) { (paddingTop ?: paddingVertical).dp.toPx().toInt() }
     val padBotPx = with(density) { (paddingBottom ?: paddingVertical).dp.toPx().toInt() }
@@ -381,8 +384,8 @@ fun Reader(
     // 跟 COVER 浮层不冲突；SIMULATION bitmap 内 InfoBar 64dp 也跟 layout 留白对齐。
     val statusBarTopPx = with(density) { WindowInsets.statusBars.getTop(density) }
     val navBarBottomPx = with(density) { WindowInsets.navigationBars.getBottom(density) }
-    val effectivePadLeft = maxOf(padHPx, cutoutLeft)
-    val effectivePadRight = maxOf(padHPx, cutoutRight)
+    val effectivePadLeft = maxOf(padLeftPx, cutoutLeft)
+    val effectivePadRight = maxOf(padRightPx, cutoutRight)
     val effectivePadTop = maxOf(padTopPx, cutoutTop, statusBarTopPx) + topInfoBarPx
     val effectivePadBottom = maxOf(padBotPx, cutoutBottom, navBarBottomPx) + bottomInfoBarPx
     val fontSizePx = with(density) { fontSize.sp.toPx() }
@@ -1687,12 +1690,7 @@ fun Reader(
 
     val bgArgb = backgroundColor.toArgb()
 
-    // Load background image bitmap (decoded + cached by BgImageManager)
-    val bgEntry = remember(bgImageUri, screenWidthPx, screenHeightPx) {
-        if (bgImageUri.isNotEmpty() && screenWidthPx > 0 && screenHeightPx > 0) {
-            BgImageManager.getBgBitmap(context, bgImageUri, screenWidthPx, screenHeightPx)
-        } else null
-    }
+    val bgEntry = com.morealm.app.ui.reader.rememberReaderBackground(bgImageUri, screenWidthPx, screenHeightPx)
     val bgBitmap = bgEntry?.bitmap
     val bgMeanColor = bgEntry?.meanColor ?: bgArgb
     val pageInfoOverlaySpec = PageInfoOverlaySpec(

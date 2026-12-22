@@ -4,11 +4,13 @@ import com.morealm.app.domain.analyzeRule.AnalyzeRule
 import com.morealm.app.domain.analyzeRule.AnalyzeRule.Companion.setCoroutineContext
 import com.morealm.app.domain.analyzeRule.AnalyzeUrl
 import com.morealm.app.domain.analyzeRule.RuleData
+import com.morealm.app.domain.analyzeRule.RuleDataInterface
 import com.morealm.app.domain.entity.BookSource
 import com.morealm.app.domain.entity.SearchBook
 import com.morealm.app.domain.http.BackstageWebView
 import com.morealm.app.domain.http.StrResponse
 import com.morealm.app.core.log.AppLog
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ensureActive
 import kotlin.coroutines.coroutineContext
 
@@ -24,6 +26,7 @@ object WebBook {
         bookSource: BookSource,
         key: String,
         page: Int? = 1,
+        onResponse: ((StrResponse) -> Unit)? = null,
     ): ArrayList<SearchBook> {
         val searchUrl = bookSource.searchUrl
         if (searchUrl.isNullOrBlank()) throw Exception("搜索url为空")
@@ -43,6 +46,7 @@ object WebBook {
         // sessions and trigger a re-login dance. Without this fallback, any transient
         // 5xx kills the search instead of letting JS rewrite the response.
         val res = fetchWithLoginCheck(analyzeUrl, bookSource)
+        onResponse?.invoke(res)
         checkRedirect(bookSource, res)
         // 参照实现对齐: detect HTTP redirect on the search request. Many sources
         // single-result-redirect to the detail page; we must propagate this flag so
@@ -66,6 +70,7 @@ object WebBook {
         bookSource: BookSource,
         url: String,
         page: Int? = 1,
+        onResponse: ((StrResponse) -> Unit)? = null,
     ): ArrayList<SearchBook> {
         val ruleData = RuleData()
         val analyzeUrl = AnalyzeUrl(
@@ -77,6 +82,7 @@ object WebBook {
             coroutineContext = coroutineContext
         )
         var res = fetchWithLoginCheck(analyzeUrl, bookSource)
+        onResponse?.invoke(res)
         checkRedirect(bookSource, res)
         return BookList.analyzeBookList(
             bookSource = bookSource,
@@ -100,8 +106,10 @@ object WebBook {
     suspend fun getBookInfoAwait(
         bookSource: BookSource,
         searchBook: SearchBook,
+        onResponse: ((StrResponse) -> Unit)? = null,
     ): SearchBook {
         searchBook.infoHtml?.takeIf { it.isNotBlank() }?.let { cachedBody ->
+            onResponse?.invoke(StrResponse(searchBook.bookUrl, cachedBody))
             BookInfo.analyzeBookInfo(
                 bookSource = bookSource,
                 searchBook = searchBook,
@@ -117,10 +125,14 @@ object WebBook {
             mUrl = searchBook.bookUrl,
             baseUrl = bookSource.bookSourceUrl,
             source = bookSource,
-            ruleData = null,
+            // The detail URL may itself contain {{book variables}} or URL-level JS.
+            // Keep the SearchBook context alive across search -> detail instead of
+            // silently starting a fresh, empty rule scope.
+            ruleData = searchBook,
             coroutineContext = coroutineContext
         )
         var res = fetchWithLoginCheck(analyzeUrl, bookSource)
+        onResponse?.invoke(res)
         checkRedirect(bookSource, res)
         BookInfo.analyzeBookInfo(
             bookSource = bookSource,
@@ -139,14 +151,23 @@ object WebBook {
         bookSource: BookSource,
         bookUrl: String,
         tocUrl: String,
+        book: RuleDataInterface? = null,
+        onResponse: ((StrResponse) -> Unit)? = null,
     ): List<ChapterResult> {
         // preUpdateJs: 目录预更新脚本
         bookSource.getTocRule().preUpdateJs?.let { preJs ->
             if (preJs.isNotBlank()) {
-                kotlin.runCatching {
-                    AnalyzeRule(null, bookSource)
+                try {
+                    AnalyzeRule(book, bookSource)
                         .setCoroutineContext(coroutineContext)
                         .evalJS(preJs)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (e: Exception) {
+                    AppLog.warn(
+                        "WebBook",
+                        "preUpdateJs failed for '${bookSource.bookSourceName}': ${e.message?.take(120)}",
+                    )
                 }
             }
         }
@@ -154,9 +175,11 @@ object WebBook {
             mUrl = tocUrl,
             baseUrl = bookUrl,
             source = bookSource,
+            ruleData = book,
             coroutineContext = coroutineContext
         )
         var res = fetchWithLoginCheck(analyzeUrl, bookSource)
+        onResponse?.invoke(res)
         checkRedirect(bookSource, res)
         return BookChapterList.analyzeChapterList(
             bookSource = bookSource,
@@ -164,6 +187,7 @@ object WebBook {
             tocUrl = tocUrl,
             redirectUrl = res.url,
             body = res.body,
+            book = book,
         )
     }
 
@@ -174,6 +198,9 @@ object WebBook {
         bookSource: BookSource,
         contentUrl: String,
         nextChapterUrl: String? = null,
+        book: RuleDataInterface? = null,
+        chapter: com.morealm.app.domain.entity.BookChapter? = null,
+        onResponse: ((StrResponse) -> Unit)? = null,
     ): String {
         val contentRule = bookSource.getContentRule()
         if (contentRule.content.isNullOrEmpty()) return contentUrl
@@ -182,6 +209,9 @@ object WebBook {
             mUrl = requestUrl,
             baseUrl = requestUrl,
             source = bookSource,
+            ruleData = book,
+            chapter = chapter,
+            nextChapterUrl = nextChapterUrl,
             coroutineContext = coroutineContext
         )
         var res = fetchWithLoginCheck(
@@ -190,6 +220,7 @@ object WebBook {
             jsStr = contentRule.webJs,
             sourceRegex = contentRule.sourceRegex,
         )
+        onResponse?.invoke(res)
         checkRedirect(bookSource, res)
         return BookContent.analyzeContent(
             bookSource = bookSource,
@@ -197,6 +228,8 @@ object WebBook {
             redirectUrl = res.url,
             body = res.body,
             nextChapterUrl = nextChapterUrl,
+            book = book,
+            chapter = chapter,
         )
     }
 
@@ -231,38 +264,42 @@ object WebBook {
      *  - Throw + has loginCheckJs: feed errResponse to JS; if JS returns 500-coded
      *    response (signal "I couldn't recover"), rethrow original; otherwise return JS-rewritten.
      */
-    private suspend fun fetchWithLoginCheck(
+    internal suspend fun fetchWithLoginCheck(
         analyzeUrl: AnalyzeUrl,
         bookSource: BookSource,
         jsStr: String? = null,
         sourceRegex: String? = null,
     ): StrResponse {
         val checkJs = bookSource.loginCheckJs
-        return runCatching {
-            val raw = if (jsStr != null || sourceRegex != null) {
+        val raw = try {
+            if (jsStr != null || sourceRegex != null) {
                 analyzeUrl.getStrResponseAwait(jsStr = jsStr, sourceRegex = sourceRegex)
             } else {
                 analyzeUrl.getStrResponseAwait()
             }
-            val initial = bypassCloudflareIfBlocked(raw, analyzeUrl, bookSource)
-            if (!checkJs.isNullOrBlank()) {
-                analyzeUrl.evalJS(checkJs, initial) as StrResponse
-            } else {
-                initial
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            if (checkJs.isNullOrBlank()) throw failure
+            val errResponse = analyzeUrl.getErrStrResponse(failure)
+            val rewritten = try {
+                analyzeUrl.evalJS(checkJs, errResponse) as StrResponse
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                throw failure
             }
-        }.getOrElse { throwable ->
-            if (!checkJs.isNullOrBlank()) {
-                val errResponse = analyzeUrl.getErrStrResponse(throwable)
-                try {
-                    val rewritten = analyzeUrl.evalJS(checkJs, errResponse) as StrResponse
-                    if (rewritten.code() == 500) throw throwable
-                    rewritten
-                } catch (_: Throwable) {
-                    throw throwable
-                }
-            } else {
-                throw throwable
-            }
+            if (rewritten.code() == 500) throw failure
+            return rewritten
+        }
+
+        // A successful request is checked exactly once. If checkJs itself fails, surface that
+        // script failure; do not feed it back through the synthetic-network-error recovery path.
+        val initial = bypassCloudflareIfBlocked(raw, analyzeUrl, bookSource)
+        return if (!checkJs.isNullOrBlank()) {
+            analyzeUrl.evalJS(checkJs, initial) as StrResponse
+        } else {
+            initial
         }
     }
 
@@ -297,17 +334,20 @@ object WebBook {
             "CF block detected source='${bookSource.bookSourceName}' code=403" +
                 " cf-ray=${response.header("cf-ray")}; fallback BackstageWebView url=$targetUrl",
         )
-        return runCatching {
+        return try {
             BackstageWebView(
                 url = targetUrl,
                 headerMap = analyzeUrl.headerMap.takeIf { it.isNotEmpty() },
                 persistCookie = true,
             ).getStrResponse()
-        }.onFailure {
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
             AppLog.warn(
                 "WebBook",
-                "CF fallback BackstageWebView failed for '${bookSource.bookSourceName}': ${it.message}",
+                "CF fallback BackstageWebView failed for '${bookSource.bookSourceName}': ${failure.message}",
             )
-        }.getOrDefault(response)
+            response
+        }
     }
 }

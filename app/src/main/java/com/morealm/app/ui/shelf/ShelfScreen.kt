@@ -52,6 +52,9 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import com.morealm.app.domain.entity.Book
 import com.morealm.app.domain.entity.BookFormat
 import com.morealm.app.domain.entity.BookGroup
+import com.morealm.app.domain.entity.folderSubtreeIds
+import com.morealm.app.domain.entity.folderBreadcrumbs
+import com.morealm.app.presentation.shelf.shelfPageWindow
 import com.morealm.app.domain.entity.ShelfGroup
 import com.morealm.app.presentation.shelf.FolderImportState
 import com.morealm.app.presentation.shelf.ImportPhase
@@ -128,11 +131,9 @@ fun ShelfScreen(
 
     // Inline search
     var showDeleteFolderConfirm by remember { mutableStateOf<String?>(null) }
-    /**
-     * 自定义封面长按菜单：值非 null 时弹出 [BookCoverActionDialog]，提供"设置封面 / 移除封面"。
-     * 跟"批量选中"互斥 —— 进入 batchMode 时这里清空。
-     */
     var bookActionTarget by remember { mutableStateOf<Book?>(null) }
+    var detailsId by rememberSaveable { mutableStateOf<String?>(null) }
+    var onlineCoverId by rememberSaveable { mutableStateOf<String?>(null) }
     // Batch selection mode
     var batchMode by remember { mutableStateOf(false) }
     var selectedIds by remember { mutableStateOf(setOf<String>()) }
@@ -161,6 +162,8 @@ fun ShelfScreen(
     LaunchedEffect(viewModel) {
         viewModel.navigateToFolder.collect { targetFolderId ->
             currentFolderId = targetFolderId
+            val owner = viewModel.allGroups.value.firstOrNull { it.id == targetFolderId }?.shelfGroupId
+            shelfFilter = owner?.let { "custom:$it" } ?: "all"
             batchMode = false
             selectedIds = emptySet()
             folderBatchMode = false
@@ -177,6 +180,10 @@ fun ShelfScreen(
     // ── 书架 tab 自定义分组（ShelfGroup 多对多；与上面的文件夹体系并存）──
     val shelfGroups by viewModel.shelfGroups.collectAsStateWithLifecycle()
     val shelfGroupBookIds by viewModel.shelfGroupBookIds.collectAsStateWithLifecycle()
+    val shelfGroupRelations by viewModel.shelfGroupRelations.collectAsStateWithLifecycle()
+    val pagedTabs by viewModel.pagedShelfTabs.collectAsStateWithLifecycle()
+    val paged = shelfFilter in pagedTabs
+    var requestedPage by rememberSaveable(shelfFilter, currentFolderId) { mutableIntStateOf(0) }
     val hiddenSmartTabs by viewModel.hiddenSmartTabs.collectAsStateWithLifecycle()
     var showCreateShelfGroupDialog by remember { mutableStateOf(false) }
     var renameShelfGroupTarget by remember { mutableStateOf<ShelfGroup?>(null) }
@@ -184,15 +191,12 @@ fun ShelfScreen(
     var showAddToShelfGroupDialog by remember { mutableStateOf(false) }
     var showManageShelfGroupsDialog by remember { mutableStateOf(false) }
     val allGroups by viewModel.allGroups.collectAsStateWithLifecycle()
-    val folderBookCounts by viewModel.folderBookCounts.collectAsStateWithLifecycle()
-    val folderCoverUrls by viewModel.folderCoverUrls.collectAsStateWithLifecycle()
     val folderImportState by viewModel.folderImportState.collectAsStateWithLifecycle()
     val importFocusTarget by viewModel.importFocusTarget.collectAsStateWithLifecycle()
     // 后台 toc 刷新状态：顶栏铃铛旋转 + 红点显示。两个 flow 都来自 ShelfRefreshController
     // / books 派生，没有额外订阅成本。
     val isRefreshing by viewModel.isRefreshing.collectAsStateWithLifecycle()
     val hasAnyUpdate by viewModel.hasAnyUpdate.collectAsStateWithLifecycle()
-    val groupHasUpdate by viewModel.groupHasUpdate.collectAsStateWithLifecycle()
     val context = androidx.compose.ui.platform.LocalContext.current
     // Web book long-press cache dialog
     var showCacheBookDialog by remember { mutableStateOf<Book?>(null) }
@@ -244,76 +248,46 @@ fun ShelfScreen(
         }
     }
 
-    // 先按文件夹确定作用域，再做纯展示筛选；筛选不写回 Book，避免破坏书架分组数据。
-    val scopedBooks = remember(allBooks, currentFolderId) {
-        if (currentFolderId != null) {
-            allBooks.filter { it.folderId == currentFolderId }
-        } else {
-            allBooks.filter { it.folderId == null }
-        }
-    }
-    // 自定义分组 tab 选中时：组员平铺全库展示（多对多成员与文件夹作用域正交），
-    // 文件夹卡隐藏——无论人在根目录还是文件夹内，看到的都是该组全部成员。
     val activeShelfGroupId = shelfFilter.takeIf { it.startsWith("custom:") }?.removePrefix("custom:")
-    val displayBooks = remember(scopedBooks, shelfFilter, allBooks, shelfGroupBookIds) {
-        if (activeShelfGroupId != null) {
-            val members = shelfGroupBookIds[activeShelfGroupId].orEmpty()
-            allBooks.filter { it.id in members }
-        } else {
-            scopedBooks.filter { it.shelfReadingState().matchesShelfFilter(shelfFilter) }
-        }
+    val scopedGroups = remember(allGroups, activeShelfGroupId) {
+        allGroups.filter { it.shelfGroupId == activeShelfGroupId }
     }
-    val booksByFolderId = remember(allBooks) {
-        allBooks.filter { it.folderId != null }.groupBy { it.folderId!! }
+    val membershipFolders = remember(shelfGroupRelations, activeShelfGroupId) {
+        shelfGroupRelations.filter { it.groupId == activeShelfGroupId }.associate { it.bookId to it.folderId }
     }
-    val folderIds = remember(groupNames, booksByFolderId, shelfFilter) {
-        if (activeShelfGroupId != null) {
-            emptyList()
-        } else {
-            groupNames.keys.filter { folderId ->
-                booksByFolderId[folderId]
-                    .orEmpty()
-                    .aggregateShelfReadingState()
-                    .matchesShelfFilter(shelfFilter)
+    val scopedBooks = remember(allBooks, activeShelfGroupId, membershipFolders) {
+        if (activeShelfGroupId == null) allBooks else allBooks.filter { it.id in membershipFolders }
+    }
+    val folderByBook = remember(scopedBooks, activeShelfGroupId, membershipFolders) {
+        scopedBooks.associate { it.id to if (activeShelfGroupId == null) it.folderId else membershipFolders[it.id] }
+    }
+    val displayBooks = remember(scopedBooks, currentFolderId, shelfFilter, folderByBook) {
+        scopedBooks.filter { folderByBook[it.id] == currentFolderId &&
+            (activeShelfGroupId != null || it.shelfReadingState().matchesShelfFilter(shelfFilter)) }
+    }
+    // 父文件夹统计包含后代；不把分组内的临时投影写回 Book.folderId。
+    val booksByFolderId = remember(scopedBooks, scopedGroups, folderByBook) {
+        val result = linkedMapOf<String, MutableList<Book>>()
+        val parents = scopedGroups.associate { it.id to it.parentId }
+        scopedBooks.forEach { book ->
+            var id = folderByBook[book.id]
+            val seen = hashSetOf<String>()
+            while (id != null && seen.add(id)) {
+                result.getOrPut(id) { arrayListOf() }.add(book)
+                id = parents[id]
             }
         }
+        result
     }
-
-    // 导入目标可能先于 Room Flow 到达：先切到目标所属作用域并清掉会遮挡目标的 UI
-    // 状态；索引解析返回 null 时保留请求，等下一次 books/groups 投影更新再重试。
-    LaunchedEffect(importFocusTarget, allBooks, folderIds, displayBooks, currentFolderId, shelfFilter, isListView) {
-        val target = importFocusTarget ?: return@LaunchedEffect
-        val targetFolderId = when (target) {
-            is ShelfImportFocusTarget.BookTarget -> {
-                val targetBook = allBooks.find { it.id == target.bookId } ?: return@LaunchedEffect
-                targetBook.folderId
-            }
-            is ShelfImportFocusTarget.FolderTarget -> null
-        }
-        if (shelfFilter != "all" || currentFolderId != targetFolderId) {
-            shelfFilter = "all"
-            currentFolderId = targetFolderId
-            batchMode = false
-            selectedIds = emptySet()
-            folderBatchMode = false
-            selectedFolderIds = emptySet()
-            showSearch = false
-            viewModel.setSearchQuery("")
-            return@LaunchedEffect
-        }
-        val index = resolveShelfImportFocusIndex(
-            target = target,
-            allBooks = allBooks,
-            visibleFolderIds = folderIds,
-            visibleBookIds = displayBooks.map { it.id },
-            currentFolderId = currentFolderId,
-        ) ?: return@LaunchedEffect
-
-        // 等本轮重组把 Lazy 容器挂载并提交 item provider，再启动可见的平滑滚动。
-        withFrameNanos { }
-        if (isListView) shelfListState.animateScrollToItem(index)
-        else shelfGridState.animateScrollToItem(index)
-        viewModel.consumeImportFocusTarget(target)
+    val folderBookCounts = remember(booksByFolderId) { booksByFolderId.mapValues { it.value.size } }
+    val folderCoverUrls = remember(booksByFolderId) {
+        booksByFolderId.mapValues { it.value.take(4).map { b -> b.customCoverUrl ?: b.coverUrl } }
+    }
+    val groupHasUpdate = remember(booksByFolderId) { booksByFolderId.mapValues { it.value.any { b -> b.lastCheckCount > 0 } } }
+    val folderIds = remember(scopedGroups, booksByFolderId, currentFolderId, shelfFilter) {
+        scopedGroups.filter { it.parentId == currentFolderId &&
+            (activeShelfGroupId != null || booksByFolderId[it.id].orEmpty().aggregateShelfReadingState().matchesShelfFilter(shelfFilter)) }
+            .map { it.id }
     }
 
     // Back handler: return to root when inside a folder
@@ -321,7 +295,7 @@ fun ShelfScreen(
         when {
             folderBatchMode -> { folderBatchMode = false; selectedFolderIds = emptySet() }
             batchMode -> { batchMode = false; selectedIds = emptySet() }
-            else -> currentFolderId = null
+            else -> currentFolderId = allGroups.firstOrNull { it.id == currentFolderId }?.parentId
         }
     }
 
@@ -443,10 +417,11 @@ fun ShelfScreen(
                         onClick = {
                             if (selectedFolderIds.isEmpty()) return@IconButton
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            val ids = selectedFolderIds
+                            val ids = folderSubtreeIds(scopedGroups, selectedFolderIds)
                             // snapshot 必须在 batchDeleteFolders 之前抓——否则 DB 删完 allBooks/allGroups 流就空了。
                             val groupsSnapshot = allGroups.filter { it.id in ids }
                             val booksSnapshot = allBooks.filter { it.folderId in ids }
+                            val relationsSnapshot = shelfGroupRelations.filter { it.folderId in ids }
                             folderBatchMode = false
                             selectedFolderIds = emptySet()
                             if (groupsSnapshot.isEmpty() && booksSnapshot.isEmpty()) return@IconButton
@@ -461,7 +436,7 @@ fun ShelfScreen(
                                     withDismissAction = true,
                                 )
                                 if (r == SnackbarResult.ActionPerformed) {
-                                    viewModel.restoreFolders(groupsSnapshot, booksSnapshot)
+                                    viewModel.restoreFolders(groupsSnapshot, booksSnapshot, relationsSnapshot)
                                 }
                             }
                         },
@@ -509,17 +484,15 @@ fun ShelfScreen(
                     IconButton(
                         onClick = {
                             // UX-1: 立即软删 + Snackbar 撤销，不再弹 BatchDeleteDialog 二次确认。
-                            // snapshot 在 viewModel.batchDeleteSoft 之前抓，DB 只删 row 不删封面文件，
-                            // 撤销 → restoreBooks 把整批 re-insert；不撤销 → commitCoverDeletion 收尾。
+                            // 原子取得删除时的书籍及封面版本，撤销窗口关闭前不删除文件。
                             if (selectedIds.isEmpty()) return@IconButton
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)  // UX-8
                             val ids = selectedIds
-                            val snapshot = allBooks.filter { it.id in ids }
                             batchMode = false
                             selectedIds = emptySet()
-                            if (snapshot.isEmpty()) return@IconButton
-                            viewModel.batchDeleteSoft(ids)
                             scope.launch {
+                                val snapshot = viewModel.batchDeleteSoft(ids)
+                                if (snapshot.isEmpty()) return@launch
                                 val r = snackbarHost.showSnackbar(
                                     message = "已删除 ${snapshot.size} 本书",
                                     actionLabel = "撤销",
@@ -529,7 +502,7 @@ fun ShelfScreen(
                                 if (r == SnackbarResult.ActionPerformed) {
                                     viewModel.restoreBooks(snapshot)
                                 } else {
-                                    viewModel.commitCoverDeletion(ids)
+                                    viewModel.commitCoverDeletion(snapshot)
                                 }
                             }
                         },
@@ -602,7 +575,7 @@ fun ShelfScreen(
                             )
                             HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
                             DropdownMenuItem(
-                                text = { Text("新建分组") },
+                                text = { Text("新建文件夹") },
                                 leadingIcon = { Icon(Icons.Default.CreateNewFolder, null) },
                                 onClick = { showImportMenu = false; showCreateGroupDialog = true },
                             )
@@ -661,20 +634,16 @@ fun ShelfScreen(
             )
         }
 
-        // Breadcrumb (like HTML: 全部 / 科幻小说)
         if (currentFolderId != null) {
-            Row(
-                modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text("全部", style = MaterialTheme.typography.bodyLarge,
-                    color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.clickable { currentFolderId = null })
-                Text(" / ", style = MaterialTheme.typography.bodyLarge,
-                    color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.3f))
-                Text(groupNames[currentFolderId] ?: "文件夹",
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = MaterialTheme.colorScheme.onBackground, fontWeight = FontWeight.SemiBold)
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = { currentFolderId = null }) {
+                    Text(shelfGroups.firstOrNull { it.id == activeShelfGroupId }?.name ?: "全部")
+                }
+                folderBreadcrumbs(scopedGroups, currentFolderId).forEach { folder ->
+                    Text("/", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    TextButton(onClick = { currentFolderId = folder.id }) { Text(folder.name) }
+                }
             }
         }
 
@@ -928,82 +897,149 @@ fun ShelfScreen(
             }
         }
 
-        // Grid/List content
-        val hasContent = displayBooks.isNotEmpty() || (currentFolderId == null && folderIds.isNotEmpty())
-        if (!booksLoaded) {
-            // UX-9: 用 Shimmer 骨架替代 CircularProgressIndicator，让冷启动 / 大量书加载
-            // 时的等待感更柔和（先看到"卡片轮廓"再填真实内容，体感比转圈快）
-            ShelfGridSkeleton(modifier = Modifier.fillMaxSize())
-        } else if (!hasContent) {
-            EmptyShelf(
-                onImportFile = {
-                    filePickerLauncher.launch(OpenDocumentRequest(arrayOf("*/*"), importInitialUri))
-                },
-                onImportFolder = { folderPickerLauncher.launch(importInitialUri) },
-                modifier = Modifier.fillMaxSize(),
-            )
-        } else if (isListView) {
-            // List view
-            LazyColumn(
-                state = shelfListState,
-                contentPadding = PaddingValues(top = 4.dp, bottom = 88.dp + WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()),
-            ) {
-                if (currentFolderId == null) {
-                    lazyItems(folderIds, key = { "folder_$it" }, contentType = { "folder" }) { folderId ->
-                        FolderListItem(
-                            name = groupNames[folderId] ?: "文件夹",
-                            bookCount = folderBookCounts[folderId] ?: 0,
-                            coverUrl = folderCoverUrls[folderId]?.firstOrNull(),
-                            customCoverUrl = allGroups.firstOrNull { it.id == folderId }?.customCoverUrl,
-                            hasUpdate = groupHasUpdate[folderId] == true,
-                            onClick = { folderClick(folderId) },
-                            onLongClick = { folderLongClick(folderId) },
-                            selected = folderBatchMode && folderId in selectedFolderIds,
-                        )
-                    }
-                }
-                lazyItems(displayBooks, key = { it.id }, contentType = { "book" }) { book ->
-                    BookListItem(
-                        book = book,
-                        onClick = { bookClick(book.id) },
-                        onLongClick = { bookLongClick(book.id) },
-                        selected = batchMode && book.id in selectedIds,
-                    )
-                }
+        BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
+            val fontScale = androidx.compose.ui.platform.LocalDensity.current.fontScale
+            val cardWidth = ((maxWidth.value - 24 - 12 * (columns - 1)) / columns.coerceAtLeast(1) - 8).coerceAtLeast(40f)
+            val rowHeight = if (isListView) maxOf(96f, 70f + 24f * fontScale) else cardWidth / 0.7f + 16f + 52f * fontScale
+            val usableHeight = (maxHeight.value - 48f - 88f - WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding().value).coerceAtLeast(rowHeight)
+            val pageSize = (usableHeight / rowHeight).toInt().coerceAtLeast(1) * if (isListView) 1 else columns.coerceAtLeast(1)
+            val window = shelfPageWindow(folderIds.size, displayBooks.size, if (paged) requestedPage else 0, if (paged) pageSize else Int.MAX_VALUE)
+            val pageFolderIds = folderIds.slice(window.folderIndices)
+            val pageBooks = displayBooks.slice(window.bookIndices)
+            LaunchedEffect(window.page, paged, currentFolderId, shelfFilter, isListView) {
+                if (paged) requestedPage = window.page
+                withFrameNanos { }
+                if (isListView) shelfListState.scrollToItem(0) else shelfGridState.scrollToItem(0)
             }
-        } else {
-            // Grid view
-            LazyVerticalGrid(
-                state = shelfGridState,
-                columns = GridCells.Fixed(columns),
-                contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 88.dp + WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp),
-            ) {
-                if (currentFolderId == null) {
-                    items(folderIds.size, key = { "folder_${folderIds[it]}" }, contentType = { "folder" }) { idx ->
-                        val folderId = folderIds[idx]
-                        val folderGroup = allGroups.firstOrNull { it.id == folderId }
-                        FolderCard(
-                            name = groupNames[folderId] ?: "文件夹",
-                            bookCount = folderBookCounts[folderId] ?: 0,
-                            coverUrls = folderCoverUrls[folderId] ?: emptyList(),
-                            customCoverUrl = folderGroup?.customCoverUrl,
-                            hasUpdate = groupHasUpdate[folderId] == true,
-                            onClick = { folderClick(folderId) },
-                            onLongClick = { folderLongClick(folderId) },
-                            selected = folderBatchMode && folderId in selectedFolderIds,
-                        )
+            // 导入目标可能先于 Room Flow 到达：先切到目标所属作用域并清掉会遮挡目标的 UI
+            // 状态；索引解析返回 null 时保留请求，等下一次 books/groups 投影更新再重试。
+            LaunchedEffect(importFocusTarget, allBooks, folderIds, displayBooks, currentFolderId, shelfFilter, isListView, paged, pageSize, requestedPage) {
+                val target = importFocusTarget ?: return@LaunchedEffect
+                val targetFolderId = when (target) {
+                    is ShelfImportFocusTarget.BookTarget -> {
+                        val targetBook = allBooks.find { it.id == target.bookId } ?: return@LaunchedEffect
+                        targetBook.folderId
                     }
+                    is ShelfImportFocusTarget.FolderTarget -> allGroups.firstOrNull { it.id == target.folderId }?.parentId
                 }
-                items(displayBooks.size, key = { displayBooks[it].id }, contentType = { "book" }) { idx ->
-                    val book = displayBooks[idx]
-                    BookGridItem(
-                        book = book,
-                        onClick = { bookClick(book.id) },
-                        onLongClick = { bookLongClick(book.id) },
-                        selected = batchMode && book.id in selectedIds,
-                    )
+                if (shelfFilter != "all" || currentFolderId != targetFolderId) {
+                    shelfFilter = "all"
+                    currentFolderId = targetFolderId
+                    batchMode = false
+                    selectedIds = emptySet()
+                    folderBatchMode = false
+                    selectedFolderIds = emptySet()
+                    showSearch = false
+                    viewModel.setSearchQuery("")
+                    return@LaunchedEffect
+                }
+                val index = resolveShelfImportFocusIndex(
+                    target = target,
+                    allBooks = allBooks,
+                    visibleFolderIds = folderIds,
+                    visibleBookIds = displayBooks.map { it.id },
+                    currentFolderId = currentFolderId,
+                ) ?: return@LaunchedEffect
+
+                if (paged && requestedPage != index / pageSize) {
+                    requestedPage = index / pageSize
+                    return@LaunchedEffect
+                }
+                withFrameNanos { }
+                val localIndex = if (paged) 0 else index
+                if (isListView) shelfListState.scrollToItem(localIndex)
+                else shelfGridState.scrollToItem(localIndex)
+                viewModel.consumeImportFocusTarget(target)
+            }
+
+            Column(Modifier.fillMaxSize()) {
+                ShelfBrowseControls(paged, window.page, window.pageCount,
+                    onModeChange = { viewModel.setShelfPaged(shelfFilter, it); requestedPage = 0 },
+                    onPageChange = { requestedPage = it })
+                Box(Modifier.weight(1f).fillMaxWidth()) {
+                    // Grid/List content
+                    val hasContent = displayBooks.isNotEmpty() || folderIds.isNotEmpty()
+                    if (!booksLoaded) {
+                        // UX-9: 用 Shimmer 骨架替代 CircularProgressIndicator，让冷启动 / 大量书加载
+                        // 时的等待感更柔和（先看到"卡片轮廓"再填真实内容，体感比转圈快）
+                        ShelfGridSkeleton(modifier = Modifier.fillMaxSize())
+                    } else if (!hasContent) {
+                        EmptyShelf(
+                            onImportFile = {
+                                filePickerLauncher.launch(OpenDocumentRequest(arrayOf("*/*"), importInitialUri))
+                            },
+                            onImportFolder = { folderPickerLauncher.launch(importInitialUri) },
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    } else if (isListView) {
+                        // List view
+                        LazyColumn(
+                            state = shelfListState,
+                            modifier = Modifier.fillMaxSize(),
+                            userScrollEnabled = !paged,
+                            contentPadding = PaddingValues(top = 4.dp, bottom = 88.dp + WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()),
+                        ) {
+                            if (pageFolderIds.isNotEmpty()) {
+                                lazyItems(pageFolderIds, key = { "folder_$it" }, contentType = { "folder" }) { folderId ->
+                                    FolderListItem(
+                                        name = groupNames[folderId] ?: "文件夹",
+                                        bookCount = folderBookCounts[folderId] ?: 0,
+                                        coverUrl = folderCoverUrls[folderId]?.firstOrNull(),
+                                        customCoverUrl = allGroups.firstOrNull { it.id == folderId }?.customCoverUrl,
+                                        hasUpdate = groupHasUpdate[folderId] == true,
+                                        onClick = { folderClick(folderId) },
+                                        onLongClick = { folderLongClick(folderId) },
+                                        selected = folderBatchMode && folderId in selectedFolderIds,
+                                    )
+                                }
+                            }
+                            lazyItems(pageBooks, key = { it.id }, contentType = { "book" }) { book ->
+                                BookListItem(
+                                    book = book,
+                                    onClick = { bookClick(book.id) },
+                                    onLongClick = { bookLongClick(book.id) },
+                                    selected = batchMode && book.id in selectedIds,
+                                )
+                            }
+                        }
+                    } else {
+                        // Grid view
+                        LazyVerticalGrid(
+                            state = shelfGridState,
+                            modifier = Modifier.fillMaxSize(),
+                            userScrollEnabled = !paged,
+                            columns = GridCells.Fixed(columns),
+                            contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 88.dp + WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(16.dp),
+                        ) {
+                            if (pageFolderIds.isNotEmpty()) {
+                                items(pageFolderIds.size, key = { "folder_${pageFolderIds[it]}" }, contentType = { "folder" }) { idx ->
+                                    val folderId = pageFolderIds[idx]
+                                    val folderGroup = allGroups.firstOrNull { it.id == folderId }
+                                    FolderCard(
+                                        name = groupNames[folderId] ?: "文件夹",
+                                        bookCount = folderBookCounts[folderId] ?: 0,
+                                        coverUrls = folderCoverUrls[folderId] ?: emptyList(),
+                                        customCoverUrl = folderGroup?.customCoverUrl,
+                                        hasUpdate = groupHasUpdate[folderId] == true,
+                                        onClick = { folderClick(folderId) },
+                                        onLongClick = { folderLongClick(folderId) },
+                                        selected = folderBatchMode && folderId in selectedFolderIds,
+                                    )
+                                }
+                            }
+                            items(pageBooks.size, key = { pageBooks[it].id }, contentType = { "book" }) { idx ->
+                                val book = pageBooks[idx]
+                                BookGridItem(
+                                    book = book,
+                                    onClick = { bookClick(book.id) },
+                                    onLongClick = { bookLongClick(book.id) },
+                                    selected = batchMode && book.id in selectedIds,
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1040,6 +1076,7 @@ fun ShelfScreen(
             folderName = groupNames[folderId] ?: "文件夹",
             autoKeywords = group?.autoKeywords.orEmpty(),
             hasCustomCover = !group?.customCoverUrl.isNullOrBlank(),
+            booksAreRetained = group?.shelfGroupId != null,
             onRename = { showRenameGroupDialog = folderId; showDeleteFolderConfirm = null },
             onReclassify = {
                 viewModel.reclassifyUngroupedBooks()
@@ -1073,24 +1110,35 @@ fun ShelfScreen(
         )
     }
 
-    // 书籍长按菜单：自定义封面 / 进入多选
+    detailsId?.let { id -> allBooks.firstOrNull { it.id == id }?.let { book ->
+        LocalBookDetails(book, viewModel.bookActions) { detailsId = null }
+    } }
+    onlineCoverId?.let { id -> allBooks.firstOrNull { it.id == id }?.let { book ->
+        OnlineCoverPicker(book, viewModel.bookActions) { onlineCoverId = null }
+    } }
     bookActionTarget?.let { targetBook ->
+        val coverError: () -> Unit = { scope.launch { snackbarHost.showSnackbar("封面未保存，请重试") } }
         val bookCoverPicker = rememberLauncherForActivityResult(
             ActivityResultContracts.PickVisualMedia()
         ) { uri ->
-            if (uri != null) viewModel.setCustomBookCover(targetBook.id, uri)
+            if (uri != null) viewModel.setCustomBookCover(targetBook, uri, coverError)
             bookActionTarget = null
         }
         BookActionDialog(
             bookTitle = targetBook.title,
             hasCustomCover = !targetBook.customCoverUrl.isNullOrBlank(),
+            onDetails = {
+                bookActionTarget = null
+                if (targetBook.localPath.isNullOrBlank()) onBookLongClick(targetBook.id) else detailsId = targetBook.id
+            },
+            onOnlineCover = { bookActionTarget = null; onlineCoverId = targetBook.id },
             onSetCover = {
                 bookCoverPicker.launch(
                     PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
                 )
             },
             onClearCover = {
-                viewModel.clearCustomBookCover(targetBook.id)
+                viewModel.setCustomBookCover(targetBook, null, coverError)
                 bookActionTarget = null
             },
             onEnterBatchMode = {
@@ -1114,7 +1162,7 @@ fun ShelfScreen(
     if (showCreateGroupDialog) {
         CreateGroupDialog(
             onConfirm = { name, keywords ->
-                viewModel.createGroup(name, keywords)
+                viewModel.createGroup(name, keywords, currentFolderId, activeShelfGroupId)
                 showCreateGroupDialog = false
             },
             onDismiss = { showCreateGroupDialog = false },
@@ -1124,9 +1172,9 @@ fun ShelfScreen(
     // Move to group dialog
     if (showMoveToGroupDialog) {
         MoveToGroupDialog(
-            groups = allGroups,
+            groups = scopedGroups,
             onSelect = { groupId ->
-                viewModel.moveToGroup(selectedIds, groupId)
+                viewModel.moveToGroup(selectedIds, groupId, activeShelfGroupId)
                 showMoveToGroupDialog = false
                 batchMode = false
                 selectedIds = emptySet()
@@ -1453,6 +1501,7 @@ private fun ManageFolderDialog(
     folderName: String,
     autoKeywords: String,
     hasCustomCover: Boolean,
+    booksAreRetained: Boolean = false,
     onRename: () -> Unit,
     onReclassify: () -> Unit,
     onSetCover: () -> Unit,
@@ -1463,7 +1512,7 @@ private fun ManageFolderDialog(
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("管理分组「$folderName」") },
+        title = { Text("管理文件夹「$folderName」") },
         text = {
             Column {
                 Row(
@@ -1518,19 +1567,21 @@ private fun ManageFolderDialog(
                     }
                 }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { onReclassify() }
-                        .padding(vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Icon(Icons.Default.AutoAwesome, null, modifier = Modifier.size(20.dp),
-                        tint = MaterialTheme.colorScheme.primary)
-                    Spacer(Modifier.width(12.dp))
-                    Text("按关键词重新归类", style = MaterialTheme.typography.bodyLarge)
+                if (!booksAreRetained) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onReclassify() }
+                            .padding(vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(Icons.Default.AutoAwesome, null, modifier = Modifier.size(20.dp),
+                            tint = MaterialTheme.colorScheme.primary)
+                        Spacer(Modifier.width(12.dp))
+                        Text("按关键词重新归类", style = MaterialTheme.typography.bodyLarge)
+                    }
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 }
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 // 进入分组多选模式：与 BookActionDialog 中"进入多选模式"对齐 —
                 // 长按一个分组，把它选中并切到顶栏的"分组多选"模式，再去逐个点选其他分组。
                 Row(
@@ -1546,7 +1597,7 @@ private fun ManageFolderDialog(
                     Column(modifier = Modifier.weight(1f)) {
                         Text("多选模式", style = MaterialTheme.typography.bodyLarge)
                         Text(
-                            "可批量删除分组（连同分组里的书）",
+                            if (booksAreRetained) "删除文件夹后书籍留在分组内" else "删除文件夹及其书架记录，原文件保留",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f),
                         )
@@ -1563,7 +1614,7 @@ private fun ManageFolderDialog(
                     Icon(Icons.Default.Delete, null, modifier = Modifier.size(20.dp),
                         tint = MaterialTheme.colorScheme.error)
                     Spacer(Modifier.width(12.dp))
-                    Text("删除分组", style = MaterialTheme.typography.bodyLarge,
+                    Text(if (booksAreRetained) "删除文件夹（保留书籍）" else "删除文件夹及书架记录", style = MaterialTheme.typography.bodyLarge,
                         color = MaterialTheme.colorScheme.error)
                 }
             }
@@ -1575,17 +1626,13 @@ private fun ManageFolderDialog(
     )
 }
 
-/**
- * 书籍长按菜单：自定义封面（设置/移除）+ 进入多选模式。
- *
- * 为什么合并在一个对话框：
- *  - 长按原本只进多选，现在加封面后两条路径共用一个入口，不分散心智
- *  - 对话框内 3 项而已，不需要独立菜单库
- */
+/** 长按只显示操作入口，详情与封面选择各自管理临时编辑状态。 */
 @Composable
 private fun BookActionDialog(
     bookTitle: String,
     hasCustomCover: Boolean,
+    onDetails: () -> Unit,
+    onOnlineCover: () -> Unit,
     onSetCover: () -> Unit,
     onClearCover: () -> Unit,
     onEnterBatchMode: () -> Unit,
@@ -1600,36 +1647,11 @@ private fun BookActionDialog(
             )
         },
         text = {
-            Column {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { onSetCover() }
-                        .padding(vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Icon(Icons.Default.Image, null, modifier = Modifier.size(20.dp),
-                        tint = MaterialTheme.colorScheme.primary)
-                    Spacer(Modifier.width(12.dp))
-                    Text(
-                        if (hasCustomCover) "更换自定义封面" else "设置自定义封面",
-                        style = MaterialTheme.typography.bodyLarge,
-                    )
-                }
-                if (hasCustomCover) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { onClearCover() }
-                            .padding(vertical = 14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Icon(Icons.Default.HideImage, null, modifier = Modifier.size(20.dp),
-                            tint = MaterialTheme.colorScheme.onSurface)
-                        Spacer(Modifier.width(12.dp))
-                        Text("恢复默认封面", style = MaterialTheme.typography.bodyLarge)
-                    }
-                }
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                BookMenuItem(Icons.Default.Info, "书籍详情", onDetails)
+                BookMenuItem(Icons.Default.Search, "下载书籍封面", onOnlineCover)
+                BookMenuItem(Icons.Default.Image, if (hasCustomCover) "更换自定义封面" else "设置自定义封面", onSetCover)
+                if (hasCustomCover) BookMenuItem(Icons.Default.HideImage, "恢复默认封面", onClearCover)
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 Row(
                     modifier = Modifier
@@ -1742,9 +1764,9 @@ private fun MoveToGroupDialog(
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("移动到分组") },
+        title = { Text("移动到文件夹") },
         text = {
-            Column {
+            Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
                 // "Ungrouped" option
                 Row(
                     modifier = Modifier
@@ -1756,7 +1778,7 @@ private fun MoveToGroupDialog(
                     Icon(Icons.Default.FolderOff, null, modifier = Modifier.size(20.dp),
                         tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f))
                     Spacer(Modifier.width(12.dp))
-                    Text("不分组", style = MaterialTheme.typography.bodyLarge)
+                    Text("移到当前分组根目录", style = MaterialTheme.typography.bodyLarge)
                 }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 groups.forEach { group ->
@@ -1770,7 +1792,7 @@ private fun MoveToGroupDialog(
                         Icon(Icons.Default.Folder, null, modifier = Modifier.size(20.dp),
                             tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.7f))
                         Spacer(Modifier.width(12.dp))
-                        Text(group.name, style = MaterialTheme.typography.bodyLarge)
+                        Text(folderBreadcrumbs(groups, group.id).joinToString(" / ") { it.name }, style = MaterialTheme.typography.bodyLarge)
                     }
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 }

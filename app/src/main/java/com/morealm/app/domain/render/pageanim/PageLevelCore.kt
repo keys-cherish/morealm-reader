@@ -4,7 +4,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -20,15 +20,14 @@ import com.morealm.app.domain.reader.runtime.WindowEntry
 import com.morealm.app.domain.reader.scroll.ScrollChapterContent
 import com.morealm.epub.render.ScrollChapterLayout
 import com.morealm.epub.render.ScrollLayoutEngine
-import com.morealm.epub.render.findColumnAt
+import com.morealm.app.domain.render.layout.ReflowAnchor
 import com.morealm.app.domain.render.layout.ScrollPageFactory
-import com.morealm.app.domain.render.layout.visibleChapterPosition
+import com.morealm.app.domain.render.layout.captureReflowAnchor
 import com.morealm.app.ui.reader.renderer.scroll.ScrollCanvasReaderState
 import androidx.compose.runtime.rememberCoroutineScope
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlin.math.roundToInt
 
 /**
  * page-level 阅读器各 Host 共享 core —— 参照实现 ReadView + TextPageFactory 模型在
@@ -67,6 +66,8 @@ class PageLevelCoreHandle internal constructor(
     val pageFactory: ScrollPageFactory,
     val windowStore: ReaderWindowStore,
     val session: ReaderSession,
+    /** 用户正在读的章：滚动模式取阅读线所在章，翻页模式等于窗口中心章。 */
+    val visibleChapterIndex: androidx.compose.runtime.State<Int>,
 )
 
 /**
@@ -95,6 +96,8 @@ fun rememberPageLevelCore(
      */
     contentVersion: Long,
     restoreToken: Long,
+    /** 一次性恢复命令的目标章；普通翻页更新 currentChapterIndex，不重发命令。 */
+    restoreChapterIndex: Int = currentChapterIndex,
     onChapterIndexChange: (Int) -> Unit,
     loadChapterContent: suspend (Int) -> ScrollChapterContent?,
     engine: ScrollLayoutEngine,
@@ -112,18 +115,13 @@ fun rememberPageLevelCore(
      * [WindowLoadCoordinator.updateLoader] 的在飞取消兜底。
      */
     layoutInputsSettled: Boolean = true,
+    /** 阅读线在视口内的 Y（垂直滚动传入）；null = 翻页模式，可见章恒等于窗口中心章。 */
+    readingLineY: Float? = null,
 ): PageLevelCoreHandle {
-    val state = remember { ScrollCanvasReaderState(initialChapterIndex = currentChapterIndex) }
-    // 同章重排（改字号/字体/行距 → engine 重建 → styleSignature 变）锚点：重排前记当前视口顶 cp，
-    // 重排完据此恢复阅读位置，避免被跨章 reset 拉回章首。-1 = 无锚点（真跨章 / 首次加载走 reset 0）。
-    var reflowAnchorCp by remember { mutableIntStateOf(-1) }
-    // reflow 恢复落点 pageIndex —— 区分「reflow 自身的 moveToPage」与「用户主动翻页」：
-    // 下方 snapshotFlow 监听到 pageIndex 偏离落点即视为用户翻页 → 让锚点失效（否则翻页后
-    // 再切字体会按旧锚点跳回翻页前位置）。-1 = 无落点。
-    var reflowSettlePageIdx by remember { mutableIntStateOf(-1) }
-    // cp 命中失败时的兜底锚：重排前记下的章内页比例（0-1）。cp 主锚 + 比例兜底两层定位，
-    // cp 越界 / 边缘命中失败时按比例就近落页，而非粗暴回章首（边缘漂移到章首根因）。
-    var reflowAnchorFraction by remember { mutableFloatStateOf(0f) }
+    val state = remember { ScrollCanvasReaderState(initialChapterIndex = restoreChapterIndex) }
+    // 连续切换字号时保留最初的锚点；用户翻页或在同页内继续滚动后再采样。
+    var reflowAnchor by remember(bookId) { mutableStateOf<ReflowAnchor?>(null) }
+    var settledPosition by remember(bookId) { mutableStateOf<Pair<Int, Float>?>(null) }
     var appliedContentVersion by remember { androidx.compose.runtime.mutableLongStateOf(0L) }
     // contentVersion 上次被记账时对应的章 idx —— 区分「同章正文重发布」（TTX 缩进烘录 /
     // 替换规则 / 简繁转换，必须整窗失效重排）与「普通跨章导航」（loadChapter 每次都换
@@ -141,7 +139,7 @@ fun rememberPageLevelCore(
     }
 
     val windowStore = remember(bookId) {
-        ReaderWindowStore(ReaderRuntimeAdapter.unitIdForChapter(currentChapterIndex))
+        ReaderWindowStore(ReaderRuntimeAdapter.unitIdForChapter(restoreChapterIndex))
     }
     val session = remember(windowStore) {
         ReaderSession(
@@ -182,33 +180,13 @@ fun rememberPageLevelCore(
         // Slider 拖动 in-place seek 的 restoreToken JUMP 路径会在 Host 层下一帧
         // 覆盖 pageIndex / pageOffset 到目标 progress（cp>0 或 prog>0 时），无副作用。
         val oldPageIdx = pageFactory.pageIndex
-        val anchorCp = reflowAnchorCp
-        if (anchorCp >= 0) {
-            // 同章重排：按重排前记下的 cp 在新 layout 定位，保持阅读位置不跳章首。
-            val hit = layout.findColumnAt(anchorCp)
-            if (hit != null) {
-                // 先记落点再 moveToPage：下方 snapshotFlow 据 settle 区分 reflow 自身翻页与
-                // 用户翻页，settle 必须在触发 pageIndex 变化前就位，否则被误判为用户翻页清锚点。
-                reflowSettlePageIdx = hit.page.pageIndex
-                pageFactory.moveToPage(hit.page.pageIndex)
-                // 横向翻页整页瞬切、pageOffset 恒 0：定位到含锚点的整页即可。若设成行内
-                // lineTop，页面会纵向偏移半页（用户报「改字体/边距后卡半页、跳页」根因）。
-                // 垂直滚动才需要把页内滚到锚点行的 Y。
-                state.pageOffset = if (horizontalPaged) 0f else hit.line.lineTop
-                // 不重置 reflowAnchorCp：连续切字体冻结锚点，避免逐次漂移（见记录处注释）。
-                AppLog.info("PageLevelCore", "  reflow restore cp=$anchorCp → page=${hit.page.pageIndex} off=${state.pageOffset} horizontalPaged=$horizontalPaged")
-            } else {
-                // cp 在新 layout 命中失败（cp 越界 / 边缘）→ 用章内页比例兜底，定位到
-                // 对应比例的页，不再粗暴回章首（边缘漂移到章首根因）。保持 anchorCp
-                // 不清，连续切字体仍稳定。
-                val lastPage = (layout.pages.size - 1).coerceAtLeast(0)
-                val targetPage = (reflowAnchorFraction.coerceIn(0f, 1f) * lastPage)
-                    .roundToInt().coerceIn(0, lastPage)
-                reflowSettlePageIdx = targetPage
-                pageFactory.moveToPage(targetPage)
-                state.pageOffset = 0f
-                AppLog.info("PageLevelCore", "  reflow fraction-fallback cp=$anchorCp miss -> frac=$reflowAnchorFraction page=$targetPage")
-            }
+        val anchor = reflowAnchor
+        if (anchor != null && anchor.chapterIndex == layout.chapterIndex) {
+            val target = anchor.resolve(layout, horizontalPaged)
+            settledPosition = target
+            pageFactory.moveToPage(target.first)
+            state.pageOffset = target.second
+            AppLog.info("PageLevelCore", "  reflow restore cp=${anchor.position} → page=${target.first} off=${target.second}")
         } else if (oldPageIdx != 0 || state.pageOffset != 0f) {
             pageFactory.moveToPage(0)
             state.pageOffset = 0f
@@ -228,27 +206,17 @@ fun rememberPageLevelCore(
         state.chapterCount = chapterCount
     }
 
-    // 外部 jump 触发器。key 含 currentChapterIndex 是修「恢复竞态丢进度」：进程死亡
-    // 恢复的首帧组合里 renderedChapter（带新 token）可能先于 currentChapterIndex 流
-    // 到位（两条 StateFlow 跨帧竞态，prop 仍是 0）——只 key restoreToken 时该帧条件
-    // `state.idx != prop` 不成立，之后 prop 变真值 effect 也不再醒来 → 窗口自顾自
-    // 加载第 0 章并把可见页上报出去，进度被覆写成第 0 章（「间歇性丢进度」成因）。
-    //
-    // 防振荡（2026-05-19 根因案例）依旧成立：appliedExternalJumpToken 保证每个 token
-    // 至多触发一次 setExternal —— page-level swap 反向通知 VM 后 prop 迟到追平时，
-    // 旧 token 已消费，不会再被拿来把窗口拽回去。
-    LaunchedEffect(restoreToken, currentChapterIndex) {
-        if (
-            restoreToken != 0L &&
-            restoreToken != appliedExternalJumpToken &&
-            state.currentChapterIndex != currentChapterIndex
-        ) {
-            appliedExternalJumpToken = restoreToken
+    // token 和目标章同源，避免把新命令与旧的 currentChapterIndex 拼成第 0 章。
+    // 即使当前已在目标章也消费 token；之后普通翻页的回报不再反向触发旧命令。
+    LaunchedEffect(restoreToken, restoreChapterIndex) {
+        if (restoreToken == 0L || restoreToken == appliedExternalJumpToken) return@LaunchedEffect
+        appliedExternalJumpToken = restoreToken
+        if (state.currentChapterIndex != restoreChapterIndex) {
             AppLog.info(
                 "PageLevelCore",
-                "[external jump] idx ${state.currentChapterIndex} → $currentChapterIndex (token=$restoreToken)",
+                "[external jump] idx ${state.currentChapterIndex} → $restoreChapterIndex (token=$restoreToken)",
             )
-            val reusedLayout = state.setExternalChapterIndex(currentChapterIndex)
+            val reusedLayout = state.setExternalChapterIndex(restoreChapterIndex)
             if (reusedLayout) {
                 // 邻章复用：layout 已就绪但 pageIndex 还是旧章的，立刻归零防越界
                 // （EMPTY_PAGE 卡死，P0 2026-05-24）。Host 的 JUMP 随后按 cp/progress
@@ -260,23 +228,35 @@ fun rememberPageLevelCore(
 
     // page-level swap → 节流通知 VM。fling 期快速跨多章只触发最后一次。
     val onChapterIndexChangeUpdated by rememberUpdatedState(onChapterIndexChange)
+    val readingLineYUpdated by rememberUpdatedState(readingLineY)
+    val visibleChapterIndex = remember(state, pageFactory) {
+        androidx.compose.runtime.derivedStateOf {
+            readingLineYUpdated
+                ?.let { pageFactory.readingLine(state.pageOffset, it)?.layout?.chapterIndex }
+                ?: state.currentChapterIndex
+        }
+    }
     LaunchedEffect(state) {
-        snapshotFlow { state.currentChapterIndex }
+        snapshotFlow { visibleChapterIndex.value }
             .distinctUntilChanged()
             .debounce(150L)
-            .collect { onChapterIndexChangeUpdated(it) }
+            .collect {
+                onChapterIndexChangeUpdated(it)
+            }
     }
 
-    // 用户主动翻页（pageIndex 偏离 reflow 落点）→ 锚点失效。否则同章翻页后再切字体会按旧
-    // 锚点跳回翻页前位置。reflow 自身的 moveToPage 落点 == reflowSettlePageIdx，不误清。
     LaunchedEffect(state, pageFactory) {
-        snapshotFlow { pageFactory.pageIndex }
-            .collect { idx ->
-                if (reflowAnchorCp >= 0 && idx != reflowSettlePageIdx) {
-                    AppLog.info("PageLevelCore", "  user paged (pageIdx=$idx != settle=$reflowSettlePageIdx) -> clear reflow anchor")
-                    reflowAnchorCp = -1
-                }
+        snapshotFlow {
+            val anchor = reflowAnchor ?: return@snapshotFlow false
+            val target = settledPosition
+            state.currentChapterIndex != anchor.chapterIndex || (target != null &&
+                (pageFactory.pageIndex != target.first || state.pageOffset != target.second))
+        }.collect { moved ->
+            if (moved) {
+                settledPosition = null
+                reflowAnchor = null
             }
+        }
     }
 
     // 边界补载自愈：翻到章末页 / 章首页时确保邻章在载。正常路径 ensureNeighbors 已经
@@ -307,16 +287,8 @@ fun rememberPageLevelCore(
         // 仅在「无锚点」时记录：连续快速切字体时锚点冻结在用户原始视口 cp，避免每次 reflow
         // 用「整页对齐后的新页首 cp」重记 → 页首单调递减、视口逐次漂移（用户报「切换字体每页
         // 都不同」根因：cp 4124→4028→3947→…）。翻页后由下方 snapshotFlow 清锚点再重记。
-        if (cur != null && cur.styleSignature != sig && reflowAnchorCp < 0) {
-            reflowAnchorCp = visibleChapterPosition(
-                layout = cur,
-                pageIndex = pageFactory.pageIndex,
-                pageOffset = state.pageOffset,
-            ) ?: -1
-            // 同时记章内页比例，作 cp 命中失败时的兜底锚（见 reflowAnchorFraction）。
-            reflowAnchorFraction = if (cur.pages.isNotEmpty()) {
-                pageFactory.pageIndex.toFloat() / cur.pages.size
-            } else 0f
+        if (cur != null && cur.styleSignature != sig && reflowAnchor == null) {
+            reflowAnchor = cur.captureReflowAnchor(pageFactory.pageIndex, state.pageOffset)
         }
         val anyStale = listOf(state.currentChapter, state.prevChapter, state.nextChapter)
             .any { it != null && it.styleSignature != sig }
@@ -346,17 +318,8 @@ fun rememberPageLevelCore(
             val sameChapterRepublish = appliedContentChapter == curIdx
             if (sameChapterRepublish) {
                 val oldLayout = state.currentChapter
-                if (oldLayout != null && reflowAnchorCp < 0) {
-                    reflowAnchorCp = visibleChapterPosition(
-                        layout = oldLayout,
-                        pageIndex = pageFactory.pageIndex,
-                        pageOffset = state.pageOffset,
-                    ) ?: -1
-                    reflowAnchorFraction = if (oldLayout.pages.isNotEmpty()) {
-                        pageFactory.pageIndex.toFloat() / oldLayout.pages.size
-                    } else {
-                        0f
-                    }
+                if (oldLayout != null && reflowAnchor == null) {
+                    reflowAnchor = oldLayout.captureReflowAnchor(pageFactory.pageIndex, state.pageOffset)
                 }
                 state.prevChapter = null
                 state.currentChapter = null
@@ -378,6 +341,6 @@ fun rememberPageLevelCore(
     }
 
     return remember(state, pageFactory, windowStore, session) {
-        PageLevelCoreHandle(state, pageFactory, windowStore, session)
+        PageLevelCoreHandle(state, pageFactory, windowStore, session, visibleChapterIndex)
     }
 }

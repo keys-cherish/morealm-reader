@@ -303,7 +303,11 @@ class ReaderTtsController(
                 "bookId=${bookId ?: "<none>"}, chapterIndex=${chapterIndex ?: -1}, " +
                 "startAtLastParagraph=$startAtLastParagraph",
         )
-        ensureTtsService(bookTitle ?: "", chapterTitle ?: "", coverUrl)
+        val generation = TtsEventBus.prepareForPlayback()
+        if (!ensureTtsService(bookTitle ?: "", chapterTitle ?: "", coverUrl, generation.restartService)) {
+            TtsEventBus.cancelPlaybackGeneration(generation.id)
+            return
+        }
         if (displayedContent != null) {
             AppLog.info("TTS", "Controller → sendCommand(LoadAndPlay)")
             TtsEventBus.sendCommand(
@@ -391,7 +395,11 @@ class ReaderTtsController(
     /** Speak text one-shot (selected text); does not affect main playback loop. */
     fun speakSelectedText(text: String) {
         if (text.isBlank()) return
-        ensureTtsService("", "")
+        val generation = TtsEventBus.prepareForPlayback()
+        if (!ensureTtsService("", "", restartService = generation.restartService)) {
+            TtsEventBus.cancelPlaybackGeneration(generation.id)
+            return
+        }
         TtsEventBus.sendCommand(TtsEventBus.Command.SpeakOneShot(text))
     }
 
@@ -434,14 +442,19 @@ class ReaderTtsController(
 
     // ── Internal ─────────────────────────────────────────────────────────────
 
-    private fun ensureTtsService(bookTitle: String, chapterTitle: String, coverUrl: String? = null) {
+    private fun ensureTtsService(
+        bookTitle: String,
+        chapterTitle: String,
+        coverUrl: String? = null,
+        restartService: Boolean = false,
+    ): Boolean {
         // 真实状态查 [TtsService.isRunning]：服务进程被系统杀掉后字段会随进程一起重置，
         // 不会像旧版本本地 Boolean 旗标那样卡死在 true。
-        if (TtsService.isRunning.get()) {
+        if (TtsService.isRunning.get() && !restartService) {
             // Just refresh metadata in case title/cover changed
             AppLog.debug("TTS", "ensureTtsService: already running, sending UpdateMeta")
             TtsEventBus.sendCommand(TtsEventBus.Command.UpdateMeta(bookTitle, chapterTitle, coverUrl))
-            return
+            return true
         }
         try {
             val intent = Intent(context, TtsService::class.java)
@@ -454,10 +467,11 @@ class ReaderTtsController(
             }
             // 不预置 isRunning = true —— 让 service 的 onCreate 自己置位。这里乐观更新
             // 反而会让短暂窗口里 (start kicked off → onCreate 之前) 的二次调用走错
-            // 分支。startForegroundService 后立刻发的 UpdateMeta 命令会进 SharedFlow
-            // buffer（capacity=8），等 service onCreate 起来 collect 时取出。
+            // 分支。startForegroundService 后立刻发的 UpdateMeta / LoadAndPlay 命令
+            // 会进入 TtsEventBus 的有界 mailbox，等 service collector 起来后按顺序取出。
             TtsEventBus.sendCommand(TtsEventBus.Command.UpdateMeta(bookTitle, chapterTitle, coverUrl))
             AppLog.info("TTS", "TTS service start kicked off; waiting for onCreate")
+            return true
         } catch (e: Exception) {
             // Common failures here: ForegroundServiceStartNotAllowedException
             // (Android 12+, app not in a foreground-allowed state),
@@ -472,6 +486,7 @@ class ReaderTtsController(
                     canOpenSettings = false,
                 )
             )
+            return false
         }
     }
 }

@@ -61,10 +61,13 @@ class MainActivity : ComponentActivity() {
             val windowSizeClass = calculateWindowSizeClass(this)
 
             // 「跟随系统主题」生效路径：系统暗色模式变化触发 isSystemInDarkTheme 重组，
-            // LaunchedEffect 把新值喂给 ThemeViewModel；ViewModel 内部按 followSystemTheme
-            // 开关决定是否切日/夜内置主题。开关关闭时这条 effect 会被忽略，不影响手动主题。
+            // LaunchedEffect 把新值喂给 ThemeViewModel。ViewModel 同时观察开关和日/夜
+            // 默认主题 Flow，所以用户修改偏好时也会立即重新对齐当前系统模式。
             val systemIsDark = isSystemInDarkTheme()
-            LaunchedEffect(systemIsDark) {
+            val followSystemTheme by themeViewModel.followSystemTheme.collectAsStateWithLifecycle()
+            val autoDayThemeId by themeViewModel.autoDayThemeId.collectAsStateWithLifecycle()
+            val autoNightThemeId by themeViewModel.autoNightThemeId.collectAsStateWithLifecycle()
+            LaunchedEffect(systemIsDark, followSystemTheme, autoDayThemeId, autoNightThemeId) {
                 themeViewModel.applySystemDarkModeIfFollowing(systemIsDark)
             }
 

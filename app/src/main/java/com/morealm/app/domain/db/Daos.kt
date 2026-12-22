@@ -84,6 +84,24 @@ interface BookDao {
     @Update
     suspend fun update(book: Book)
 
+    // 书架弹窗可能在阅读进度、分组或封面更新前打开，禁止用旧 Book 整行覆盖。
+    @Query("UPDATE books SET title = :title, author = :author WHERE id = :id AND localPath IS NOT NULL")
+    suspend fun updateLocalDetails(id: String, title: String, author: String): Int
+
+    @Query("UPDATE books SET customCoverUrl = :cover WHERE id = :id AND customCoverUrl IS :expected")
+    suspend fun replaceCover(id: String, expected: String?, cover: String?): Int
+
+    @Query("UPDATE books SET folderId = :target WHERE id = :id AND folderId IS :expected")
+    suspend fun changeFolder(id: String, expected: String?, target: String?): Int
+
+    @Query("UPDATE books SET pinned = NOT pinned WHERE id = :id")
+    suspend fun togglePinned(id: String)
+
+    @Transaction
+    suspend fun removeWithSnapshot(ids: List<String>): List<Book> = ids.mapNotNull { id ->
+        getById(id)?.also { deleteById(id) }
+    }
+
     /**
      * 批量 update：@Transaction 让 forEach 内的多次 update 在单 SQLite 事务内执行，
      * 1000 本书入库速度从 5-10s 降到 < 500ms（避免每行各开一次事务）。
@@ -154,6 +172,24 @@ interface BookDao {
 
     @Query("SELECT * FROM books ORDER BY lastReadAt DESC")
     suspend fun getAllBooksSync(): List<Book>
+
+    @Query("UPDATE books SET extras = :extras WHERE id = :id AND extras = :expectedExtras")
+    suspend fun updateExtrasIfUnchanged(id: String, expectedExtras: String, extras: String): Int
+
+    @Query("""UPDATE books SET lastReadChapter = :chapter, lastReadPosition = :position,
+        readProgress = :progress, lastReadAt = :updatedAt WHERE id = :id AND lastReadAt < :updatedAt
+        AND (lastReadChapter < :chapter OR (lastReadChapter = :chapter AND lastReadPosition < :position))""")
+    suspend fun mergeRemoteProgress(id: String, chapter: Int, position: Int, progress: Float, updatedAt: Long): Int
+
+    @Query("""UPDATE books SET
+        title = CASE WHEN (title = :fallbackTitle OR title = '') AND :title != '' THEN :title ELSE title END,
+        author = CASE WHEN author = '' THEN :author ELSE author END,
+        description = CASE WHEN description IS NULL OR description = '' THEN :description ELSE description END,
+        kind = CASE WHEN kind IS NULL OR kind = '' THEN :kind ELSE kind END,
+        coverUrl = CASE WHEN coverUrl IS NULL OR coverUrl = '' THEN :coverUrl ELSE coverUrl END,
+        isComic = CASE WHEN :isComic THEN 1 ELSE isComic END WHERE id = :id""")
+    suspend fun fillExternalMetadata(id: String, fallbackTitle: String, title: String, author: String,
+        description: String, kind: String, coverUrl: String?, isComic: Boolean)
 }
 
 @Dao
@@ -172,6 +208,9 @@ interface ChapterDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertAll(chapters: List<BookChapter>)
+
+    @Update
+    suspend fun update(chapter: BookChapter)
 
     @Query("DELETE FROM book_chapters WHERE bookId = :bookId")
     suspend fun deleteByBookId(bookId: String)
@@ -338,6 +377,29 @@ interface BookGroupDao {
 
     @Query("SELECT * FROM book_groups ORDER BY sortOrder")
     suspend fun getAllGroupsSync(): List<BookGroup>
+
+    @Query("DELETE FROM books WHERE folderId IN (:ids)")
+    suspend fun deleteFolderBooks(ids: List<String>)
+
+    @Query("UPDATE shelf_group_books SET folderId = NULL WHERE folderId IN (:ids)")
+    suspend fun releaseFolderMembers(ids: List<String>)
+
+    @Query("DELETE FROM book_groups WHERE id IN (:ids)")
+    suspend fun deleteFolderRows(ids: List<String>)
+
+    @Transaction
+    suspend fun deleteTree(id: String) {
+        val all = getAllGroupsSync()
+        val root = all.firstOrNull { it.id == id } ?: return
+        val ids = com.morealm.app.domain.entity.folderSubtreeIds(
+            all.filter { it.shelfGroupId == root.shelfGroupId }, setOf(id))
+        ids.toList().chunked(400).forEach { chunk ->
+            // 分组目录只解除本组归类；全局目录沿用删除书架记录、保留原文件的语义。
+            if (root.shelfGroupId == null) deleteFolderBooks(chunk)
+            releaseFolderMembers(chunk)
+            deleteFolderRows(chunk)
+        }
+    }
 }
 
 @Dao
@@ -356,6 +418,15 @@ interface ShelfGroupDao {
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun addBooks(entries: List<ShelfGroupBook>)
 
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun restoreRelations(entries: List<ShelfGroupBook>)
+
+    @Query("UPDATE shelf_group_books SET folderId = :folderId WHERE groupId = :groupId AND bookId IN (:bookIds)")
+    suspend fun moveBooks(groupId: String, bookIds: List<String>, folderId: String?)
+
+    @Query("DELETE FROM book_groups WHERE shelfGroupId = :groupId")
+    suspend fun deleteGroupFolders(groupId: String)
+
     @Query("DELETE FROM shelf_group_books WHERE groupId = :groupId AND bookId IN (:bookIds)")
     suspend fun removeBooks(groupId: String, bookIds: List<String>)
 
@@ -368,6 +439,7 @@ interface ShelfGroupDao {
     @Transaction
     suspend fun deleteGroupWithMembers(id: String) {
         deleteGroupRelations(id)
+        deleteGroupFolders(id)
         deleteGroupRow(id)
     }
 }
@@ -510,11 +582,19 @@ interface ThemeDao {
     @Query("SELECT * FROM themes ORDER BY isBuiltin DESC, name")
     fun getAllThemes(): Flow<List<ThemeEntity>>
 
-    @Query("SELECT * FROM themes WHERE isActive = 1 LIMIT 1")
+    @Query("SELECT * FROM themes WHERE isActive = 1 ORDER BY isBuiltin ASC, id LIMIT 1")
     fun getActiveTheme(): Flow<ThemeEntity?>
 
     @Query("SELECT COUNT(*) FROM themes WHERE isActive = 1")
     suspend fun countActiveThemes(): Int
+
+    /**
+     * Read the active row without subscribing to the Room flow.  Theme startup
+     * reconciliation must use this value rather than a ViewModel's provisional
+     * StateFlow value, which may still represent the previous process state.
+     */
+    @Query("SELECT * FROM themes WHERE isActive = 1 ORDER BY isBuiltin ASC, id LIMIT 1")
+    suspend fun getActiveThemeSync(): ThemeEntity?
 
     @Query("SELECT * FROM themes WHERE id = :id")
     suspend fun getById(id: String): ThemeEntity?
@@ -524,6 +604,40 @@ interface ThemeDao {
 
     @Query("UPDATE themes SET isActive = 1 WHERE id = :id")
     suspend fun activate(id: String)
+
+    /**
+     * Atomically make [id] the only active theme.
+     *
+     * Checking the target before clearing the current row keeps a stale or
+     * deleted preference from leaving the database with no active theme.  If
+     * an older database has multiple active rows, the chosen existing row is
+     * normalized to the sole active row as part of the same transaction.
+     */
+    @Transaction
+    suspend fun activateExclusive(id: String): ThemeEntity? {
+        val targetId = getById(id)?.id ?: getActiveThemeSync()?.id ?: return null
+        deactivateAll()
+        activate(targetId)
+        return getById(targetId)
+    }
+
+    /** Upsert a group and activate its first/selected row in one transaction. */
+    @Transaction
+    suspend fun upsertAndActivate(
+        themes: List<ThemeEntity>,
+        activeId: String,
+    ): ThemeEntity? {
+        val previousActiveId = getActiveThemeSync()?.id
+        if (themes.isNotEmpty()) {
+            upsertAll(themes.map { it.copy(isActive = false) })
+        }
+        val targetId = getById(activeId)?.id
+            ?: previousActiveId?.takeIf { getById(it) != null }
+            ?: return null
+        deactivateAll()
+        activate(targetId)
+        return getById(targetId)
+    }
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(theme: ThemeEntity)
@@ -537,8 +651,55 @@ interface ThemeDao {
     @Query("DELETE FROM themes WHERE id = :id AND isBuiltin = 0")
     suspend fun deleteCustomTheme(id: String)
 
+    /**
+     * Delete a custom theme and, if it was active, select the fallback in the
+     * same transaction.  The active row is normalized even when an old
+     * database contains duplicate active flags.
+     */
+    @Transaction
+    suspend fun deleteCustomAndActivateFallback(
+        id: String,
+        fallbackId: String,
+    ): ThemeEntity? {
+        val target = getById(id) ?: return getActiveThemeSync()
+        if (target.isBuiltin) return getActiveThemeSync()
+
+        val current = getActiveThemeSync()
+        if (current?.id == id) {
+            if (getById(fallbackId) == null) return current
+            deactivateAll()
+            activate(fallbackId)
+        } else if (current != null) {
+            deactivateAll()
+            activate(current.id)
+        }
+        deleteCustomTheme(id)
+        return getActiveThemeSync()
+    }
+
     @Query("SELECT * FROM themes")
     suspend fun getAllSync(): List<ThemeEntity>
+
+    /**
+     * Insert/update all built-ins and normalize the active flag in one
+     * transaction.  A pre-existing custom active theme is retained; otherwise
+     * [fallbackId] is activated.  This also repairs old databases that happen
+     * to contain more than one active row.
+     */
+    @Transaction
+    suspend fun ensureBuiltins(
+        builtins: List<ThemeEntity>,
+        fallbackId: String,
+    ): ThemeEntity? {
+        val previousActiveId = getActiveThemeSync()?.id
+        deactivateAll()
+        upsertAll(builtins.map { it.copy(isActive = false) })
+
+        val targetId = previousActiveId?.takeIf { getById(it) != null } ?: fallbackId
+        if (getById(targetId) == null) return null
+        activate(targetId)
+        return getById(targetId)
+    }
 }
 
 /**

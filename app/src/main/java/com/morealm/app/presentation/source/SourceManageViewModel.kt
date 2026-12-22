@@ -16,10 +16,10 @@ import com.morealm.app.core.log.AppLog
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.util.concurrent.atomic.AtomicInteger
 import javax.inject.Inject
 
 @HiltViewModel
@@ -76,7 +76,8 @@ class BookSourceManageViewModel @Inject constructor(
             else srcList.map { src ->
                 overlay[src.bookSourceUrl]?.let { src.copy(enabled = it) } ?: src
             }
-            SourcesSnapshot(merged)
+            // 列表以 url 作 LazyColumn key：任何上游重复都会让 Compose 抛 "Key was already used"
+            SourcesSnapshot(merged.distinctBy { it.bookSourceUrl })
         }
         .onEach { snapshot ->
             AppLog.info(
@@ -652,29 +653,66 @@ class BookSourceManageViewModel @Inject constructor(
     val isDebugging: StateFlow<Boolean> = _isDebugging.asStateFlow()
 
     private var debugJob: kotlinx.coroutines.Job? = null
+    private val debugPublicationLock = Any()
+    private var debugGeneration: Long = 0L
 
     fun debugSource(source: BookSource, keyword: String) {
-        debugJob?.cancel()
-        _debugSteps.value = emptyList()
-        _isDebugging.value = true
+        val generation: Long
+        val oldJob: kotlinx.coroutines.Job?
+        synchronized(debugPublicationLock) {
+            generation = ++debugGeneration
+            oldJob = debugJob
+            debugJob = null
+            _debugSteps.value = emptyList()
+            _isDebugging.value = true
+        }
+        oldJob?.cancel()
 
-        debugJob = viewModelScope.launch(Dispatchers.IO) {
+        val newJob = viewModelScope.launch(Dispatchers.IO) {
             try {
                 SourceDebug.debug(source, keyword) { step ->
-                    _debugSteps.value = _debugSteps.value + step
+                    synchronized(debugPublicationLock) {
+                        if (debugGeneration == generation) {
+                            _debugSteps.value = _debugSteps.value + step
+                        }
+                    }
                 }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (e: Exception) {
-                _debugSteps.value = _debugSteps.value + SourceDebug.DebugStep(
-                    "错误", error = e.message, success = false
-                )
+                synchronized(debugPublicationLock) {
+                    if (debugGeneration == generation) {
+                        _debugSteps.value = _debugSteps.value + SourceDebug.DebugStep(
+                            "错误", error = e.message, success = false
+                        )
+                    }
+                }
             } finally {
-                _isDebugging.value = false
+                synchronized(debugPublicationLock) {
+                    if (debugGeneration == generation) {
+                        _isDebugging.value = false
+                        debugJob = null
+                    }
+                }
+            }
+        }
+        synchronized(debugPublicationLock) {
+            if (debugGeneration == generation) {
+                debugJob = newJob
+            } else {
+                newJob.cancel()
             }
         }
     }
 
     fun cancelDebug() {
-        debugJob?.cancel()
-        _isDebugging.value = false
+        val oldJob: kotlinx.coroutines.Job?
+        synchronized(debugPublicationLock) {
+            ++debugGeneration
+            oldJob = debugJob
+            debugJob = null
+            _isDebugging.value = false
+        }
+        oldJob?.cancel()
     }
 }

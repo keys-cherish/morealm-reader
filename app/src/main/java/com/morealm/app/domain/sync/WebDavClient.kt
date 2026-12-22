@@ -148,7 +148,8 @@ class WebDavClient(
             .method("PROPFIND", xml.toRequestBody("application/xml".toMediaType()))
             .header("Depth", "1").build()).execute()
         response.use { resp ->
-            if (!resp.isSuccessful && resp.code != 207) return@withContext emptyList()
+            if (resp.code == 404) return@withContext emptyList()
+            if (!resp.isSuccessful && resp.code != 207) throw WebDavException(describeError(resp, "List"))
             val body = resp.body?.string() ?: return@withContext emptyList()
             parsePropfindResponse(body, url)
         }

@@ -1,6 +1,33 @@
 package com.morealm.app.domain.render.layout
 
 import com.morealm.epub.render.ScrollChapterLayout
+import com.morealm.epub.render.findColumnAt
+import kotlin.math.roundToInt
+
+/** 同章重排保留锚点行在视口中的相对位置，包括首行上方的留白和滚到半行的偏移。 */
+internal data class ReflowAnchor(
+    val chapterIndex: Int,
+    val position: Int,
+    val lineOffset: Float,
+    val pageFraction: Float,
+    val atStart: Boolean,
+) {
+    fun resolve(layout: ScrollChapterLayout, horizontal: Boolean): Pair<Int, Float> {
+        if (chapterIndex != layout.chapterIndex || atStart) return 0 to 0f
+        val hit = layout.findColumnAt(position)
+        if (hit == null) return (pageFraction * layout.pages.lastIndex.coerceAtLeast(0)).roundToInt() to 0f
+        val offset = if (horizontal) 0f else (hit.line.lineTop + lineOffset).coerceIn(0f, hit.page.height)
+        return hit.page.pageIndex to offset
+    }
+}
+
+internal fun ScrollChapterLayout.captureReflowAnchor(page: Int, offset: Float): ReflowAnchor? {
+    val position = visibleChapterPosition(this, page, offset) ?: return null
+    val hit = findColumnAt(position)
+    val relative = if (hit?.page?.pageIndex == page) offset - hit.line.lineTop else 0f
+    return ReflowAnchor(chapterIndex, position, relative,
+        (page.toFloat() / pages.lastIndex.coerceAtLeast(1)).coerceIn(0f, 1f), page == 0 && offset <= 0f)
+}
 
 /**
  * 取得当前视口锚点对应的章内字符坐标。

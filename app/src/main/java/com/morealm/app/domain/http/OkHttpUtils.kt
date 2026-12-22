@@ -3,6 +3,7 @@ package com.morealm.app.domain.http
 import com.morealm.app.core.log.AppLog
 import com.morealm.app.domain.http.SSLHelper.trustAllSSL
 import kotlinx.coroutines.suspendCancellableCoroutine
+import okhttp3.brotli.BrotliInterceptor
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.ConnectionSpec
@@ -44,6 +45,9 @@ val okHttpClient: OkHttpClient by lazy {
         // Trust self-signed / expired certs — many small Chinese book-source sites ship them.
         // Without this, "Chain validation failed" / "Trust anchor not found" kills ~30% of sources.
         .trustAllSSL()
+        // 声明 br,gzip 并按 Content-Encoding 解压：部分书源服务器不论请求头都回 Brotli，
+        // 不解压正文就是乱码（#18 目录接口）。源自带 Accept-Encoding 时原样透传。
+        .addInterceptor(BrotliInterceptor)
         .addInterceptor { chain ->
             try {
                 val request = chain.request()

@@ -1,6 +1,13 @@
 package com.morealm.app.ui.reader.renderer.scroll
 
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.navigationBarsIgnoringVisibility
+import androidx.compose.foundation.layout.statusBarsIgnoringVisibility
+import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 
 /**
  * V2 滚动 Canvas 阅读器 InfoBar 配置 —— 顶部 / 底部状态栏（章节名 / 时间 / 电池 / 进度等）。
@@ -33,7 +40,23 @@ data class ScrollCanvasInfoBarConfig(
     val footerLeft: String,
     val footerCenter: String,
     val footerRight: String,
+    val showStatusBar: Boolean = false,
 )
+
+/** 瞬时显示系统栏不应触发逐帧重排，按阅读设置和设备固定安全区一次确定上下边距。 */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun readerSafeInsets(infoBar: ScrollCanvasInfoBarConfig?): ReaderSafeInsets {
+    val density = LocalDensity.current
+    val cutout = WindowInsets.displayCutout
+    val status = if (infoBar?.showStatusBar == true) WindowInsets.statusBarsIgnoringVisibility.getTop(density) else 0
+    return ReaderSafeInsets(
+        top = maxOf(cutout.getTop(density), status),
+        bottom = maxOf(cutout.getBottom(density), WindowInsets.navigationBarsIgnoringVisibility.getBottom(density)),
+    )
+}
+
+internal data class ReaderSafeInsets(val top: Int, val bottom: Int)
 
 /**
  * 信息栏 slot 按「内容类型」决定显隐，而非按位置：

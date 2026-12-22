@@ -59,6 +59,13 @@ class ReaderSession(
                 )
 
                 is EnsureResult.Ready -> error("Window store returned an inconsistent ready state")
+                EnsureResult.OutsideWindow -> {
+                    pendingTarget = null
+                    NavigationPreparation.Failed(
+                        transaction = transaction,
+                        message = "Target unit is outside the current reader window",
+                    )
+                }
             }
         }
     }

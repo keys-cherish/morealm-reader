@@ -15,12 +15,16 @@ import com.morealm.app.domain.entity.rule.TocRule
 import com.morealm.app.domain.analyzeRule.JsExtensions
 import com.morealm.app.domain.http.CacheManager
 import com.morealm.app.domain.http.CookieStore
+import com.morealm.app.domain.source.SourceLoginScriptApi
 import kotlinx.serialization.builtins.serializer
 import com.script.ScriptBindings
 import com.script.rhino.RhinoScriptEngine
 import kotlinx.serialization.builtins.nullable
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.coroutines.CancellationException
+import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.EmptyCoroutineContext
 
 private val jsonParser = Json { ignoreUnknownKeys = true; isLenient = true; encodeDefaults = true }
 
@@ -163,6 +167,8 @@ data class BookSource(
         loginData: Map<String, String> = emptyMap(),
         preludeJs: String = "",
         extraBindings: ((ScriptBindings) -> Unit)? = null,
+        coroutineContext: CoroutineContext = EmptyCoroutineContext,
+        loginApi: SourceLoginScriptApi? = null,
     ) {
         val loginJs = getLoginJs()
         if (!loginJs.isNullOrBlank()) {
@@ -173,13 +179,18 @@ data class BookSource(
                     throw('Function login not implements!!!')
                 }
             """.trimIndent()
-            evalJS(js) { bindings ->
-                bindings["result"] = loginData.toMutableMap()
-                bindings["book"] = null
-                bindings["chapter"] = null
-                bindings["isLongClick"] = false
-                extraBindings?.invoke(bindings)
-            }
+            evalJS(
+                jsStr = js,
+                extraBindings = { bindings ->
+                    bindings["result"] = loginData.toMutableMap()
+                    bindings["book"] = null
+                    bindings["chapter"] = null
+                    bindings["isLongClick"] = false
+                    extraBindings?.invoke(bindings)
+                },
+                coroutineContext = coroutineContext,
+                loginApi = loginApi,
+            )
         }
     }
 
@@ -310,12 +321,21 @@ data class BookSource(
 
     // ── Header ──
 
-    fun getHeaderMap(hasLoginHeader: Boolean = false): HashMap<String, String> = HashMap<String, String>().apply {
+    fun getHeaderMap(
+        hasLoginHeader: Boolean = false,
+        coroutineContext: CoroutineContext = EmptyCoroutineContext,
+    ): HashMap<String, String> = HashMap<String, String>().apply {
         header?.let {
             try {
                 val headerStr = when {
-                    it.startsWith("@js:", true) -> evalJS(it.substring(4)).toString()
-                    it.startsWith("<js>", true) -> evalJS(it.substring(4, it.lastIndexOf("<"))).toString()
+                    it.startsWith("@js:", true) -> evalJS(
+                        it.substring(4),
+                        coroutineContext = coroutineContext,
+                    ).toString()
+                    it.startsWith("<js>", true) -> evalJS(
+                        it.substring(4, it.lastIndexOf("<")),
+                        coroutineContext = coroutineContext,
+                    ).toString()
                     else -> it
                 }
                 jsonParser.decodeFromString<Map<String, String>>(headerStr).let { map -> putAll(map) }
@@ -334,8 +354,13 @@ data class BookSource(
     /**
      * 执行JS（书源级别，供header中@js:调用、login脚本等）
      */
-    fun evalJS(jsStr: String, extraBindings: ((ScriptBindings) -> Unit)? = null): Any? {
-        return JsExtensions.withRuntimeContext(this) {
+    fun evalJS(
+        jsStr: String,
+        extraBindings: ((ScriptBindings) -> Unit)? = null,
+        coroutineContext: CoroutineContext = EmptyCoroutineContext,
+        loginApi: SourceLoginScriptApi? = null,
+    ): Any? {
+        return JsExtensions.withRuntimeContext(this, coroutineContext) {
             val bindings = ScriptBindings()
             bindings["java"] = JsExtensions
             bindings["source"] = this
@@ -343,19 +368,32 @@ data class BookSource(
             bindings["cookie"] = CookieStore
             bindings["cache"] = CacheManager
             extraBindings?.invoke(bindings)
-            val scope = com.morealm.app.domain.source.SourceScriptRuntime.shared.createScope(bindings, jsLib)
             try {
-                RhinoScriptEngine.eval(jsStr, scope)
-            } catch (e: Exception) {
+                val scope = com.morealm.app.domain.source.SourceScriptRuntime.shared.createScope(
+                    bindings,
+                    jsLib,
+                    coroutineContext,
+                )
+                loginApi?.let { api ->
+                    // Install the login bridge after jsLib has run so library globals still see
+                    // the regular JsExtensions object. The bridge itself has that object as its
+                    // prototype and owns only login-specific methods.
+                    scope.put("java", scope, api.createJavaBridge(scope, JsExtensions))
+                }
+                RhinoScriptEngine.eval(jsStr, scope, coroutineContext)
+            } catch (e: Throwable) {
                 // 把书源名打到 log——RhinoScriptEngine 看不到 source 实例，但定位
                 // 「哪个源的 JS 触发栈溢出 / 抛错」对运维至关重要。脚本前 80 字符
                 // 也 dump 出来，配合 logcat tag=RhinoEngine 的栈帧能精确定位是
                 // loginUrl / loginCheckJs / jsLib / header @js 哪一段。
-                com.morealm.app.core.log.AppLog.warn(
-                    "BookSource.evalJS",
-                    "evalJS failed [source='${bookSourceName}' url='${bookSourceUrl}']: " +
-                        "${e.message?.take(120)} | jsHead='${jsStr.take(80).replace("\n", "\\n")}'",
-                )
+                if (e !is CancellationException) {
+                    com.morealm.app.core.log.AppLog.warn(
+                        "BookSource.evalJS",
+                        "evalJS failed [source='${bookSourceName}' url='${bookSourceUrl}']: " +
+                            "${e.message?.take(120)} | jsHead='${jsStr.take(80).replace("\n", "\\n")}'",
+                        e,
+                    )
+                }
                 throw e
             }
         }
@@ -393,8 +431,10 @@ data class BookSource(
             json?.let { runCatching { jsonParser.decodeFromString<ContentRule>(it) }.getOrNull() }
 
         @TypeConverter
-        fun reviewRuleToString(rule: ReviewRule?): String = "null"
+        fun reviewRuleToString(rule: ReviewRule?): String =
+            jsonParser.encodeToString(ReviewRule.serializer().nullable, rule)
         @TypeConverter
-        fun stringToReviewRule(json: String?): ReviewRule? = null
+        fun stringToReviewRule(json: String?): ReviewRule? =
+            json?.let { runCatching { jsonParser.decodeFromString<ReviewRule>(it) }.getOrNull() }
     }
 }

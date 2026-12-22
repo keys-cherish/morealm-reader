@@ -1,5 +1,10 @@
 # 发版操作手册（CD）
 
+## 发布分支
+
+从 2.1 之后，开发、合并、打标签和更新 `update.json` 都使用 `dev`。`main` 仅保留历史版本。
+以下命令假设 `dev` 已跟踪目标仓库的 `dev` 分支，先用 `git branch -vv` 核对远端。
+
 ## 2.1 本地发布记录
 
 - 版本：2.1，versionCode：17。
@@ -97,18 +102,19 @@ defaultConfig {
 ### 3. commit & push
 
 ```bash
+git switch dev
 git add app/build.gradle.kts CHANGELOG.md
 git commit -m "chore: release 1.0.0-alpha2"
-git push origin <你的分支>
+git push
 ```
 
-如果你在 feature 分支，先合并到 main 再打 tag。
+如果你在 feature 分支，先合并到 `dev` 再打 tag。发布工作流会核验标签提交已进入远端 `dev`。
 
 ### 4. 打 tag 触发发版
 
 ```bash
 git tag v1.0.0-alpha2
-git push --tags
+git push "$(git config branch.dev.remote)" refs/tags/v1.0.0-alpha2
 ```
 
 > tag 必须以 `v` 开头，后面接的版本号必须与 `versionName` 完全一致（release.yml 第一道 gate 会校验，不一致直接 fail）。
@@ -120,6 +126,7 @@ git push --tags
 ### 6. 验收
 
 - 打开 `https://github.com/keys-cherish/morealm-reader/releases`，确认有新 release，附带 `MoRealm-1.0.0-alpha2.apk`，正文是你写的 changelog section。
+- 附件可下载后，在 `dev` 更新 `update.json`，检查版本号、链接和更新说明。
 - 在你的设备上点开应用 → 我的 → 关于 → 检查更新，应该提示「当前已是最新版本」。
 - 在一个低版本设备上点检查更新，应该弹出 Dialog 引导下载。
 

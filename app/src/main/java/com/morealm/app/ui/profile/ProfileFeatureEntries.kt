@@ -20,6 +20,20 @@ class ChangelogFeature @Inject constructor() : FeatureEntry {
     }
 }
 
+/** 父级菜单使用真实导航目的地，系统返回与页面返回共用同一返回栈。 */
+class ProfileSettingsFeature @Inject constructor() : FeatureEntry {
+    override fun NavGraphBuilder.register(nav: FeatureNav) {
+        ProfileSettingsCategory.entries.forEach { category ->
+            composable(category.route) {
+                ProfileSettingsScreen(category, onBack = nav::back, onNavigate = nav::navigate)
+            }
+        }
+        composable("profile_widget") {
+            WidgetSettingsScreen(onBack = nav::back)
+        }
+    }
+}
+
 /** 贡献者页注册（样板 2）。 */
 class ContributorsFeature @Inject constructor() : FeatureEntry {
     override fun NavGraphBuilder.register(nav: FeatureNav) {
@@ -41,6 +55,7 @@ class DonateFeature @Inject constructor() : FeatureEntry {
 @Module
 @InstallIn(SingletonComponent::class)
 abstract class ProfileFeatureModule {
+    @Binds @IntoSet abstract fun settings(impl: ProfileSettingsFeature): FeatureEntry
     @Binds @IntoSet abstract fun changelog(impl: ChangelogFeature): FeatureEntry
     @Binds @IntoSet abstract fun contributors(impl: ContributorsFeature): FeatureEntry
     @Binds @IntoSet abstract fun donate(impl: DonateFeature): FeatureEntry

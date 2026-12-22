@@ -30,6 +30,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import com.morealm.app.domain.image.sourceImageModel
 import com.morealm.app.presentation.search.SearchResult
 
 /**
@@ -74,7 +75,12 @@ fun AddToShelfDialog(
                     // 封面：64×88 — 比搜索列表的 90×128 略小，符合 dialog 紧凑空间约束
                     if (!result.coverUrl.isNullOrBlank()) {
                         AsyncImage(
-                            model = result.coverUrl,
+                            model = sourceImageModel(
+                                url = result.coverUrl!!,
+                                sourceIdentity = result.sourceUrl,
+                                book = result.searchBook?.toBook(),
+                                isCover = true,
+                            ),
                             contentDescription = result.title,
                             contentScale = ContentScale.Crop,
                             modifier = Modifier

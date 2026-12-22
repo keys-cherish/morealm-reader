@@ -7,6 +7,11 @@ import com.morealm.app.domain.preference.AppPreferences
 import com.morealm.app.domain.repository.BackupRepository
 import com.morealm.app.domain.repository.BookRepository
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import com.morealm.app.di.ApplicationScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.encodeToString
@@ -41,6 +46,8 @@ class WebDavBookProgressSync @Inject constructor(
     private val prefs: AppPreferences,
     private val backupRepo: BackupRepository,
     private val bookRepo: BookRepository,
+    private val contentIdentity: LocalBookContentIdentity,
+    @ApplicationScope private val appScope: CoroutineScope,
 ) {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
@@ -52,6 +59,7 @@ class WebDavBookProgressSync @Inject constructor(
      * called instead.
      */
     private val lastUploadedChapter = ConcurrentHashMap<String, Int>()
+    private val lastUploadedAt = ConcurrentHashMap<String, Long>()
 
     /** Single-flight guard so two rapid chapter changes don't race a PUT. */
     private val uploadMutex = Mutex()
@@ -60,32 +68,47 @@ class WebDavBookProgressSync @Inject constructor(
      * Reader hook: called from `ReaderProgressController.saveProgress()`
      * on every successful DB save. Cheap when sync is off.
      */
-    suspend fun maybeUpload(book: Book, progress: ReadProgress) {
-        if (!prefs.syncBookProgress.first()) return
-        if (lastUploadedChapter[book.id] == progress.chapterIndex) return
-        upload(book, progress)
+    fun scheduleUpload(book: Book, progress: ReadProgress, force: Boolean = false) {
+        // 网络操作不占住本地进度保存锁，也不随阅读页面销毁而取消。
+        appScope.launch(Dispatchers.IO) { maybeUpload(book, progress, force) }
+    }
+
+    suspend fun maybeUpload(book: Book, progress: ReadProgress, force: Boolean = false) {
+        uploadMutex.withLock {
+            if (!prefs.syncBookProgress.first()) return
+            if (progress.updatedAt <= (lastUploadedAt[book.id] ?: Long.MIN_VALUE)) return
+            if (!force && lastUploadedChapter[book.id] == progress.chapterIndex) return
+            uploadLocked(book, progress)
+        }
     }
 
     /** Force an upload regardless of the per-chapter throttle. */
-    suspend fun upload(book: Book, progress: ReadProgress) {
+    suspend fun upload(book: Book, progress: ReadProgress) = uploadMutex.withLock { uploadLocked(book, progress) }
+
+    private suspend fun uploadLocked(book: Book, progress: ReadProgress) {
         val client = createClient() ?: return
         val dir = currentDir()
         val progressDir = WebDavLayout.subPath(dir, WebDavLayout.SUBDIR_BOOK_PROGRESS)
-        uploadMutex.withLock {
-            try {
-                client.mkdir(progressDir)
-                val payload = BookProgress.from(book, progress)
-                val bytes = json.encodeToString(payload).toByteArray()
-                client.upload(
-                    "$progressDir/${book.id}.json",
-                    bytes,
-                    "application/json",
-                )
-                lastUploadedChapter[book.id] = progress.chapterIndex
-                AppLog.info("WebDAV", "Progress uploaded for ${book.title} @ ch ${progress.chapterIndex}")
-            } catch (e: Exception) {
-                AppLog.error("WebDAV", "Progress upload failed for ${book.id}: ${e.message}", e)
-            }
+        try {
+            client.mkdir(progressDir)
+            val identity = contentIdentity.resolve(book)
+            val payload = BookProgress.from(book, progress).copy(
+                contentSha256 = identity?.sha256,
+                contentSize = identity?.size,
+            )
+            val bytes = json.encodeToString(payload).toByteArray(Charsets.UTF_8)
+            client.upload(
+                "$progressDir/${book.id}.json",
+                bytes,
+                "application/json",
+            )
+            lastUploadedChapter[book.id] = progress.chapterIndex
+            lastUploadedAt[book.id] = progress.updatedAt
+            AppLog.info("WebDAV", "Progress uploaded for ${book.title} @ ch ${progress.chapterIndex}")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            AppLog.error("WebDAV", "Progress upload failed for ${book.id}: ${e.message}", e)
         }
     }
 
@@ -95,37 +118,52 @@ class WebDavBookProgressSync @Inject constructor(
      *
      * @return number of books updated.
      */
-    suspend fun downloadAll(): Int {
+    suspend fun downloadAll(): Int = uploadMutex.withLock { downloadLocked() }
+
+    private suspend fun downloadLocked(): Int {
         if (!prefs.syncBookProgress.first()) return 0
         val client = createClient() ?: return 0
         val dir = currentDir()
         val progressDir = WebDavLayout.subPath(dir, WebDavLayout.SUBDIR_BOOK_PROGRESS)
-        val files = try {
-            client.listFiles(progressDir)
-        } catch (e: Exception) {
-            AppLog.warn("WebDAV", "list bookProgress failed: ${e.message}")
-            return 0
-        }
+        val files = client.listFiles(progressDir)
         var merged = 0
+        val localBooks = bookRepo.getAllBooksSync()
+        val fingerprints = HashMap<String, LocalBookContentIdentity.Fingerprint?>()
         for (file in files) {
             if (file.isDirectory || !file.name.endsWith(".json")) continue
             try {
                 val raw = client.download("$progressDir/${file.name}")
                 if (raw.isEmpty()) continue
-                val remote = json.decodeFromString<BookProgress>(String(raw))
-                val local = bookRepo.getById(remote.bookId) ?: continue
-                if (shouldMerge(local, remote)) {
-                    bookRepo.update(
-                        local.copy(
-                            lastReadChapter = remote.chapterIndex,
-                            lastReadPosition = remote.chapterPosition,
-                            readProgress = remote.totalProgress,
-                            lastReadAt = remote.updatedAt,
-                        )
-                    )
-                    lastUploadedChapter[remote.bookId] = remote.chapterIndex
-                    merged++
+                val remote = json.decodeFromString<BookProgress>(String(raw, Charsets.UTF_8))
+                if (remote.chapterIndex < 0 || remote.chapterPosition < 0 || !remote.totalProgress.isFinite() ||
+                    remote.totalProgress !in 0f..1f) continue
+                val candidates = if (remote.contentSha256.isNullOrEmpty()) {
+                    localBooks.filter { it.id == remote.bookId }
+                } else {
+                    if (!isContentSha256(remote.contentSha256)) continue
+                    localBooks.filter { !it.localPath.isNullOrBlank() }
                 }
+                for (candidate in candidates) {
+                    val identity = if (remote.contentSha256.isNullOrEmpty()) null else {
+                        if (!fingerprints.containsKey(candidate.id)) {
+                            // 尺寸只做预筛；最终身份始终由完整内容摘要决定。
+                            val resolved = contentIdentity.resolve(candidate, remote.contentSize)
+                            if (resolved != null) fingerprints[candidate.id] = resolved
+                            resolved
+                        } else fingerprints[candidate.id]
+                    }
+                    if (!progressIdentityMatches(candidate.id, identity?.sha256, remote)) continue
+                    // 相同文件的多个本地副本都可合并，绝不按同名书或任意第一条猜配。
+                    val changed = bookRepo.mergeRemoteProgress(candidate.id, remote.chapterIndex,
+                        remote.chapterPosition, remote.totalProgress, remote.updatedAt)
+                    if (changed > 0) {
+                        lastUploadedChapter[candidate.id] = remote.chapterIndex
+                        lastUploadedAt[candidate.id] = remote.updatedAt
+                        merged++
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 AppLog.warn("WebDAV", "Progress merge skipped for ${file.name}: ${e.message}")
             }
@@ -141,13 +179,6 @@ class WebDavBookProgressSync @Inject constructor(
      * tiebreaker prevents an older device with stale progress from
      * silently rolling back a newer device's bookmark on app start.
      */
-    private fun shouldMerge(local: Book, remote: BookProgress): Boolean {
-        if (remote.updatedAt <= local.lastReadAt) return false
-        return remote.chapterIndex > local.lastReadChapter ||
-            (remote.chapterIndex == local.lastReadChapter &&
-                remote.chapterPosition > local.lastReadPosition)
-    }
-
     private suspend fun createClient(): WebDavClient? {
         val url = prefs.webDavUrl.first()
         val user = prefs.webDavUser.first()

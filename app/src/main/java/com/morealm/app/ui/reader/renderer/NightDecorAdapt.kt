@@ -64,8 +64,9 @@ internal fun adaptAuthoredColorForReaderBg(
         }
         AuthoredColorRole.BACKGROUND -> {
             when {
-                hsl[1] < 0.08f && hsl[2] < 0.18f -> hsl[2] = 0.36f
-                hsl[1] < 0.08f -> hsl[2] = 0.28f
+                // 暗底上反向压缩灰阶，保留表格行、单元格和内嵌标签之间的明暗层次。
+                // 上限给浅色文字留出对比度，下限让浅灰底仍能与阅读器黑底区分。
+                hsl[1] < 0.08f -> hsl[2] = ((1f - hsl[2]) * 0.54f).coerceIn(0.09f, 0.32f)
                 else -> {
                     hsl[1] = minOf(hsl[1] * 0.34f, 0.3f)
                     hsl[2] = if (hsl[2] >= 0.35f) 0.47f else 0.4f

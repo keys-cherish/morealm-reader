@@ -57,6 +57,7 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.morealm.app.domain.entity.Book
+import com.morealm.app.domain.image.sourceImageModel
 import com.morealm.app.presentation.library.LibraryFilter
 import com.morealm.app.presentation.library.LibrarySection
 import com.morealm.app.presentation.library.LibraryViewModel
@@ -304,7 +305,12 @@ internal fun LibraryBookItem(book: Book, onClick: () -> Unit) {
             val cover = book.displayCoverUrl
             if (cover != null) {
                 AsyncImage(
-                    model = cover,
+                    model = sourceImageModel(
+                        url = cover,
+                        sourceIdentity = book.sourceUrl ?: book.sourceId ?: book.origin,
+                        book = book,
+                        isCover = true,
+                    ),
                     contentDescription = book.title,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize(),

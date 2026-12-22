@@ -145,19 +145,12 @@ fun BookSourceManageScreen(
     val filePickerLauncher = rememberLauncherForActivityResult(
         contract = androidx.activity.result.contract.ActivityResultContracts.GetContent()
     ) { uri: Uri? ->
-        uri?.let {
-            try {
-                val json = context.contentResolver.openInputStream(it)?.use { stream ->
-                    stream.bufferedReader().readText()
-                }
-                if (json != null) {
-                    viewModel.importFromUri(it) { json }
-                } else {
-                    Toast.makeText(context, "文件内容为空", Toast.LENGTH_SHORT).show()
-                }
-            } catch (e: Exception) {
-                AppLog.error("SourceManage", "读取文件失败", e)
-                Toast.makeText(context, ErrorMessages.forUser("读取文件", e), Toast.LENGTH_SHORT).show()
+        uri?.let { selected ->
+            // 大合集的文件读取与解析都在 ViewModel 的 IO 调度器执行，避免首批入库前卡住 UI。
+            viewModel.importFromUri(selected) { input ->
+                context.contentResolver.openInputStream(input)?.use { stream ->
+                    stream.bufferedReader(Charsets.UTF_8).readText()
+                } ?: error("文件内容为空")
             }
         }
     }

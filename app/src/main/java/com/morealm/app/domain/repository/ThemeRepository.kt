@@ -14,6 +14,8 @@ import com.morealm.app.domain.preference.AppPreferences
 import com.morealm.app.domain.entity.BuiltinThemes
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.security.MessageDigest
@@ -26,6 +28,14 @@ class ThemeRepository @Inject constructor(
     private val preferences: AppPreferences,
     @ApplicationContext private val context: Context,
 ) {
+    /**
+     * Room makes each DAO activation atomic, while this mutex also keeps the
+     * database write and the synchronous startup preference mirror together
+     * when several callers (startup, a system-mode event, and a manual click)
+     * arrive at the same time.
+     */
+    private val themeMutationMutex = Mutex()
+
     private val json = Json { ignoreUnknownKeys = true }
 
     /** Cache directory for theme background images downloaded from http(s) URLs.
@@ -49,15 +59,37 @@ class ThemeRepository @Inject constructor(
      *  主题是否仍然存在（自定义主题可能被用户删除），不存在时由调用方 fallback。 */
     suspend fun getThemeById(id: String): ThemeEntity? = themeDao.getById(id)
 
+    /**
+     * Synchronous snapshot for decision making. This deliberately bypasses
+     * the Room Flow because a ViewModel StateFlow can still contain its
+     * provisional cold-start value while the database is opening.
+     */
+    suspend fun getActiveThemeSnapshot(): ThemeEntity? = themeDao.getActiveThemeSync()
+
     suspend fun activateTheme(themeId: String) {
-        themeDao.deactivateAll()
-        themeDao.activate(themeId)
-        // Determine isNight for sync prefs (used on next startup to avoid flash)
-        val theme = themeDao.getById(themeId)
-        preferences.setActiveTheme(themeId, theme?.isNightTheme ?: true)
+        themeMutationMutex.withLock {
+            activateThemeLocked(themeId)
+        }
     }
 
-    suspend fun saveAndActivate(theme: ThemeEntity) {
+    private suspend fun activateThemeLocked(themeId: String) {
+        // The DAO keeps the old active row if a stale/deleted id is supplied.
+        // Determine isNight from the row actually activated for the startup
+        // mirror, rather than from the requested id.
+        val theme = themeDao.activateExclusive(themeId) ?: return
+        preferences.setActiveTheme(theme.id, theme.isNightTheme)
+    }
+
+    private suspend fun upsertAndActivateLocked(
+        themes: List<ThemeEntity>,
+        activeId: String,
+    ): ThemeEntity? {
+        val active = themeDao.upsertAndActivate(themes, activeId)
+        active?.let { preferences.setActiveTheme(it.id, it.isNightTheme) }
+        return active
+    }
+
+    private suspend fun resolveSavedTheme(theme: ThemeEntity): ThemeEntity {
         val existingId = if (!theme.isBuiltin && themeDao.getById(theme.id) == null) {
             themeDao.getAllSync()
                 .firstOrNull { !it.isBuiltin && it.name == theme.name }
@@ -65,9 +97,23 @@ class ThemeRepository @Inject constructor(
         } else {
             null
         }
-        val savedTheme = theme.copy(id = existingId ?: theme.id, isActive = false)
-        themeDao.insert(savedTheme)
-        activateTheme(savedTheme.id)
+        return theme.copy(id = existingId ?: theme.id, isActive = false)
+    }
+
+    suspend fun saveAndActivate(theme: ThemeEntity) {
+        themeMutationMutex.withLock {
+            val savedTheme = resolveSavedTheme(theme)
+            upsertAndActivateLocked(listOf(savedTheme), savedTheme.id)
+        }
+    }
+
+    /** Save a bundle and activate its first theme as one Room transaction. */
+    suspend fun saveAndActivateAll(themes: List<ThemeEntity>) {
+        if (themes.isEmpty()) return
+        themeMutationMutex.withLock {
+            val savedThemes = themes.map { resolveSavedTheme(it) }
+            upsertAndActivateLocked(savedThemes, savedThemes.first().id)
+        }
     }
 
     /**
@@ -109,8 +155,9 @@ class ThemeRepository @Inject constructor(
                 val (dayTheme, nightTheme) = readConfig.toThemeEntities(inaccessibleBg)
                 // 路径检查 + copy 到 internal（如果可读）
                 val resolved = listOf(dayTheme, nightTheme).map { it.withResolvedBg(inaccessibleBg) }
-                themeDao.upsertAll(resolved)
-                activateTheme(resolved.first().id)  // 默认激活白天
+                themeMutationMutex.withLock {
+                    upsertAndActivateLocked(resolved, resolved.first().id) // 默认激活白天
+                }
                 AppLog.info("Theme", "ReadConfig imported as 2 themes (day+night), inaccessible bg paths: ${inaccessibleBg.size}")
                 LegacyImportResult.ReadConfigImported(resolved, inaccessibleBg)
             } else {
@@ -128,7 +175,11 @@ class ThemeRepository @Inject constructor(
     suspend fun importLegacyThemes(jsonArray: String): List<ThemeEntity> {
         val configs = json.decodeFromString<List<LegacyThemeConfig>>(jsonArray)
         val entities = configs.map { it.toThemeEntity().withResolvedBg(mutableListOf()) }
-        themeDao.upsertAll(entities)
+        if (entities.isNotEmpty()) {
+            themeMutationMutex.withLock {
+                upsertAndActivateLocked(entities, entities.first().id)
+            }
+        }
         return entities
     }
 
@@ -222,13 +273,13 @@ class ThemeRepository @Inject constructor(
     }
 
     suspend fun deleteCustomTheme(themeId: String) {
-        val theme = themeDao.getById(themeId) ?: return
-        if (theme.isBuiltin) return
-        // If deleting the active theme, switch to default first
-        if (theme.isActive) {
-            activateTheme(BuiltinThemes.moRealm.id)
+        themeMutationMutex.withLock {
+            val active = themeDao.deleteCustomAndActivateFallback(
+                id = themeId,
+                fallbackId = BuiltinThemes.moRealm.id,
+            )
+            active?.let { preferences.setActiveTheme(it.id, it.isNightTheme) }
         }
-        themeDao.deleteCustomTheme(themeId)
     }
 
     /**
@@ -244,18 +295,10 @@ class ThemeRepository @Inject constructor(
     }
 
     suspend fun ensureBuiltinThemes() {
-        val builtins = BuiltinThemes.all()
-        val activeId = themeDao.getAllSync().firstOrNull { it.isActive }?.id
-        themeDao.upsertAll(builtins.map { theme ->
-            theme.copy(isActive = theme.id == activeId)
-        })
-        // Only set default active if no theme is currently active (fresh install)
-        if (themeDao.countActiveThemes() == 0) {
-            // 真·首次安装：getFollowSystemThemeSync() 在 AppPreferences 里默认 true，
-            // 这里就直接按当前系统暗色态选 paper / moRealm；否则 ThemeViewModel 拿到
-            // initialTheme=paper（系统白天）但 DB activate 写的是 moRealm，进入主屏后
-            // activeTheme StateFlow 收到 DB 真值会从白闪到夜（再被 applySystemDarkMode
-            // IfFollowing 异步切回白），用户能看到一次明显的颜色跳变。
+        themeMutationMutex.withLock {
+            val builtins = BuiltinThemes.all()
+            // Only choose a system-aware fallback for a genuinely empty theme
+            // table. An existing custom active row is retained by the DAO.
             val followSystem = preferences.getFollowSystemThemeSync()
             val firstThemeId = if (followSystem) {
                 val sysIsNight = isSystemInNightMode()
@@ -263,11 +306,12 @@ class ThemeRepository @Inject constructor(
             } else {
                 builtins.first().id
             }
-            themeDao.activate(firstThemeId)
-            // 同步到 themePrefs，让冷启动 getActiveThemeIdSync 命中正确主题；
-            // 不然下次启动 sync 路径还是默认 morealm_default 又闪一次。
-            val targetTheme = builtins.first { it.id == firstThemeId }
-            preferences.setActiveTheme(firstThemeId, targetTheme.isNightTheme)
+            val active = themeDao.ensureBuiltins(builtins, firstThemeId)
+            if (active != null) {
+                // Keep the synchronous mirror aligned with the row selected in
+                // the transaction, including a retained custom theme.
+                preferences.setActiveTheme(active.id, active.isNightTheme)
+            }
         }
     }
 

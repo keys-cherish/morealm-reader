@@ -1,11 +1,17 @@
 package com.morealm.app.service
 
 import com.morealm.app.domain.entity.TtsVoice
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.util.ArrayDeque
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** Shared TTS playback state — single source of truth, owned by TtsEngineHost in TtsService. */
 data class TtsPlaybackState(
@@ -50,6 +56,11 @@ data class TtsPlaybackState(
  * - playbackState: shared observable state, written by TtsEngineHost only.
  */
 object TtsEventBus {
+    data class PlaybackGeneration(
+        val id: Long,
+        val restartService: Boolean,
+    )
+
     /** Service → ViewModel */
     sealed class Event {
         /**
@@ -172,6 +183,8 @@ object TtsEventBus {
         data class SetVoice(val voiceName: String) : Command()
         data class SetSkipPattern(val pattern: String) : Command()
         data class SetSleepMinutes(val minutes: Int) : Command()
+        /** Notification +10 action; handled by the service host without a ViewModel. */
+        data class AddSleepMinutes(val minutes: Int = 10) : Command()
 
         /** One-shot speech (selected text); does not affect main playback loop. */
         data class SpeakOneShot(val text: String) : Command()
@@ -192,16 +205,211 @@ object TtsEventBus {
     private val _events = MutableSharedFlow<Event>(extraBufferCapacity = 8)
     val events = _events.asSharedFlow()
 
-    private val _commands = MutableSharedFlow<Command>(extraBufferCapacity = 8)
-    val commands = _commands.asSharedFlow()
+    /**
+     * Service commands use a bounded mailbox rather than a replaying event
+     * stream. The service is the only production consumer; pending commands
+     * survive startup until it subscribes, while consumed commands disappear.
+     */
+    private val commandMailbox = TtsCommandMailbox()
+    val commands: Flow<Command> = commandMailbox.flow()
 
     private val _playbackState = MutableStateFlow(TtsPlaybackState())
     val playbackState: StateFlow<TtsPlaybackState> = _playbackState.asStateFlow()
 
     fun sendEvent(event: Event) { _events.tryEmit(event) }
-    fun sendCommand(command: Command) { _commands.tryEmit(command) }
+    fun sendCommand(command: Command) { commandMailbox.offer(command) }
+    /** Re-arm command acceptance when a fresh service instance is created. */
+    fun beginServiceConsumer() { commandMailbox.beginServiceConsumer() }
+    /** Open a new producer request before startForegroundService/LoadAndPlay. */
+    fun prepareForPlayback(): PlaybackGeneration = commandMailbox.prepareForPlayback()
+    fun cancelPlaybackGeneration(generation: Long) {
+        commandMailbox.cancelPlaybackGeneration(generation)
+    }
+    suspend fun awaitPlaybackAfterStop(timeoutMs: Long = 1_000L): Boolean =
+        commandMailbox.awaitPlaybackAfterStop(timeoutMs)
 
     fun updatePlayback(transform: TtsPlaybackState.() -> TtsPlaybackState) {
         _playbackState.value = _playbackState.value.transform()
+    }
+}
+
+/**
+ * Single-consumer, bounded command handoff for [TtsEventBus].
+ *
+ * `SharedFlow(replay = 0)` drops values emitted before the service subscribes;
+ * replaying the last value would repeat a consumed LoadAndPlay after restart.
+ * This mailbox keeps only unconsumed commands and coalesces stale playback
+ * starts when a stop or pause arrives first.
+ */
+internal class TtsCommandMailbox(
+    private val capacity: Int = 64,
+) {
+    private data class Entry(
+        val generation: Long,
+        val command: TtsEventBus.Command,
+    )
+
+    private val lock = Any()
+    private val pending = ArrayDeque<Entry>()
+    private val wake = Channel<Unit>(Channel.CONFLATED)
+    private val consumerActive = AtomicBoolean(false)
+    private var accepting = true
+    private var nextGeneration = 0L
+    private var lastStopGeneration = Long.MIN_VALUE
+    private var cancelledGeneration = Long.MIN_VALUE
+
+    init {
+        require(capacity > 0)
+    }
+
+    fun offer(command: TtsEventBus.Command) {
+        synchronized(lock) {
+            if (!accepting && command !is TtsEventBus.Command.StopService) return
+            when (command) {
+                is TtsEventBus.Command.StopService -> {
+                    // A stop issued before service startup cancels any queued
+                    // play/load. The stop itself remains the only command.
+                    pending.clear()
+                    accepting = false
+                    lastStopGeneration = nextGeneration
+                }
+                is TtsEventBus.Command.Pause -> {
+                    remove { it.command is TtsEventBus.Command.LoadAndPlay || it.command is TtsEventBus.Command.Play }
+                }
+                is TtsEventBus.Command.LoadAndPlay -> {
+                    // Keep the newest requested chapter. A queued Play is
+                    // redundant once a LoadAndPlay is pending.
+                    remove { it.command is TtsEventBus.Command.LoadAndPlay || it.command is TtsEventBus.Command.Play }
+                }
+                is TtsEventBus.Command.Play -> {
+                    if (pending.any { it.command is TtsEventBus.Command.LoadAndPlay }) return
+                    remove { it.command is TtsEventBus.Command.Play }
+                }
+                else -> Unit
+            }
+            trimFor()
+            pending.addLast(Entry(nextGeneration, command))
+        }
+        wake.trySend(Unit)
+    }
+
+    fun beginServiceConsumer() {
+        synchronized(lock) {
+            accepting = true
+        }
+        wake.trySend(Unit)
+    }
+
+    fun prepareForPlayback(): TtsEventBus.PlaybackGeneration {
+        synchronized(lock) {
+            val restartService = !accepting
+            nextGeneration += 1
+            accepting = true
+            cancelledGeneration = Long.MIN_VALUE
+            wake.trySend(Unit)
+            return TtsEventBus.PlaybackGeneration(nextGeneration, restartService)
+        }
+    }
+
+    fun cancelPlaybackGeneration(generation: Long) {
+        synchronized(lock) {
+            remove { entry ->
+                entry.generation == generation && isPlaybackCommand(entry.command)
+            }
+            cancelledGeneration = maxOf(cancelledGeneration, generation)
+        }
+        wake.trySend(Unit)
+    }
+
+    suspend fun awaitPlaybackAfterStop(timeoutMs: Long): Boolean {
+        val result = kotlinx.coroutines.withTimeoutOrNull(timeoutMs) {
+            while (true) {
+                val decision = synchronized(lock) {
+                    when {
+                        pending.any {
+                            it.generation > lastStopGeneration && isPlaybackRequest(it.command)
+                        } -> true
+                        cancelledGeneration > lastStopGeneration -> false
+                        else -> null
+                    }
+                }
+                when (decision) {
+                    true -> return@withTimeoutOrNull true
+                    false -> return@withTimeoutOrNull false
+                    null -> wake.receive()
+                }
+            }
+        }
+        return result == true
+    }
+
+    fun flow(): Flow<TtsEventBus.Command> = kotlinx.coroutines.flow.flow {
+        check(consumerActive.compareAndSet(false, true)) {
+            "TtsCommandMailbox supports one service consumer"
+        }
+        try {
+            while (true) emit(next())
+        } finally {
+            consumerActive.set(false)
+        }
+    }
+
+    private suspend fun next(): TtsEventBus.Command {
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            synchronized(lock) {
+                if (pending.isNotEmpty()) return pending.removeFirst().command
+            }
+            wake.receive()
+        }
+    }
+
+    private fun remove(predicate: (Entry) -> Boolean) {
+        val iterator = pending.iterator()
+        while (iterator.hasNext()) {
+            if (predicate(iterator.next())) iterator.remove()
+        }
+    }
+
+    private fun trimFor() {
+        if (pending.size < capacity) return
+        val iterator = pending.iterator()
+        while (iterator.hasNext()) {
+            if (isDroppable(iterator.next().command)) {
+                iterator.remove()
+                return
+            }
+        }
+        // The queue is full of control/content commands. Preserve the newest
+        // command and drop the oldest bounded entry as a final fallback.
+        pending.removeFirst()
+    }
+
+    private fun isDroppable(command: TtsEventBus.Command): Boolean = when (command) {
+        is TtsEventBus.Command.UpdateMeta,
+        is TtsEventBus.Command.SetSpeed,
+        is TtsEventBus.Command.SetVoice,
+        is TtsEventBus.Command.SetSkipPattern,
+        is TtsEventBus.Command.SetSleepMinutes,
+        is TtsEventBus.Command.AddSleepMinutes,
+        -> true
+        else -> false
+    }
+
+    private fun isPlaybackCommand(command: TtsEventBus.Command): Boolean = when (command) {
+        is TtsEventBus.Command.UpdateMeta,
+        is TtsEventBus.Command.LoadAndPlay,
+        is TtsEventBus.Command.Play,
+        is TtsEventBus.Command.SpeakOneShot,
+        -> true
+        else -> false
+    }
+
+    private fun isPlaybackRequest(command: TtsEventBus.Command): Boolean = when (command) {
+        is TtsEventBus.Command.LoadAndPlay,
+        is TtsEventBus.Command.Play,
+        is TtsEventBus.Command.SpeakOneShot,
+        -> true
+        else -> false
     }
 }

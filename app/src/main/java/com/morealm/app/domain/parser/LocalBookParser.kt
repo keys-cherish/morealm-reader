@@ -477,69 +477,23 @@ object LocalBookParser {
         return parts
     }
 
-    // ── TXT read buffer (Ported from the reference implementation TextFile.txtBuffer sliding window) ──
-    private const val TXT_READ_BUFFER_SIZE = 8 * 1024 * 1024 // 8MB
-    private var txtReadBuffer: ByteArray? = null
-    private var txtBufferUri: String? = null
-    private var txtBufferStart = -1L
-    private var txtBufferEnd = -1L
+    // Readers, prefetch and TTS share immutable byte snapshots. Releasing or
+    // refilling the cache cannot mutate the bytes used by an in-flight reader.
+    private val txtChapterBuffer = TxtChapterBuffer()
 
     fun readTxtChapter(context: Context, uri: Uri, chapter: BookChapter): String {
-        val charsetName = getCachedCharset(context, uri)
-        val cs = charset(charsetName)
-        val start = chapter.startPosition
-        val length = (chapter.endPosition - start).toInt()
-        if (length <= 0) return "（本章内容为空）"
-
-        val uriStr = uri.toString()
-
-        // Check if chapter fits in current sliding window
-        if (txtBufferUri == uriStr && txtReadBuffer != null
-            && start >= txtBufferStart && chapter.endPosition <= txtBufferEnd
-        ) {
-            val offset = (start - txtBufferStart).toInt()
-            return String(txtReadBuffer!!, offset, length, cs)
-        }
-
-        // Cache miss — reload buffer window around this chapter
-        return context.contentResolver.openInputStream(uri)?.use { stream ->
-            val alignedStart = TXT_READ_BUFFER_SIZE * (start / TXT_READ_BUFFER_SIZE)
-            var skipped = 0L
-            while (skipped < alignedStart) {
-                val n = stream.skip(alignedStart - skipped)
-                if (n <= 0) break
-                skipped += n
-            }
-            val bufSize = TXT_READ_BUFFER_SIZE.coerceAtMost(
-                (chapter.endPosition - alignedStart + TXT_READ_BUFFER_SIZE / 2).toInt()
-                    .coerceAtMost(TXT_READ_BUFFER_SIZE)
-            )
-            val buf = txtReadBuffer?.takeIf { it.size >= bufSize } ?: ByteArray(bufSize)
-            var totalRead = 0
-            while (totalRead < bufSize) {
-                val n = stream.read(buf, totalRead, bufSize - totalRead)
-                if (n <= 0) break
-                totalRead += n
-            }
-            txtReadBuffer = buf
-            txtBufferUri = uriStr
-            txtBufferStart = alignedStart
-            txtBufferEnd = alignedStart + totalRead
-
-            val offset = (start - alignedStart).toInt()
-            val readLen = length.coerceAtMost(totalRead - offset)
-            if (readLen > 0) String(buf, offset, readLen, cs)
-            else "（本章内容为空）"
-        } ?: "（本章内容为空）"
+        val cs = charset(getCachedCharset(context, uri))
+        return txtChapterBuffer.read(
+            key = uri.toString(),
+            start = chapter.startPosition,
+            end = chapter.endPosition,
+            charset = cs,
+            open = { context.contentResolver.openInputStream(uri) },
+        ).ifEmpty { "（本章内容为空）" }
     }
 
-    /** Release TXT read buffer memory (call when leaving reader) */
-    fun releaseTxtBuffer() {
-        txtReadBuffer = null
-        txtBufferUri = null
-        txtBufferStart = -1L
-        txtBufferEnd = -1L
-    }
+    /** Release snapshots without blocking the UI on a pending disk read. */
+    fun releaseTxtBuffer() = txtChapterBuffer.clear()
 
     // ── Charset detection with cache ─────────────────────
 

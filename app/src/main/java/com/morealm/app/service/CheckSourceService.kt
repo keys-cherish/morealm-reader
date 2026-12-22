@@ -16,6 +16,7 @@ import com.morealm.app.domain.db.BookSourceDao
 import com.morealm.app.domain.webbook.CheckSource
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -23,8 +24,11 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.isActive
+import kotlin.coroutines.coroutineContext
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 
 /**
@@ -63,8 +67,8 @@ class CheckSourceService : Service() {
         /** Service 当前状态。Idle = 没在跑；Running = 正在校验，含进度；Done = 跑完。*/
         sealed interface State {
             data object Idle : State
-            data class Running(val total: Int, val done: Int) : State
-            data class Done(val total: Int, val invalidCount: Int) : State
+            data class Running(val total: Int, val done: Int, val batchId: Long = 0L) : State
+            data class Done(val total: Int, val invalidCount: Int, val batchId: Long = 0L) : State
         }
 
         private val _state = MutableStateFlow<State>(State.Idle)
@@ -76,6 +80,9 @@ class CheckSourceService : Service() {
          */
         private val _results = MutableStateFlow<Map<String, CheckSource.CheckResult>>(emptyMap())
         val results: StateFlow<Map<String, CheckSource.CheckResult>> = _results.asStateFlow()
+
+        private val nextBatchId = AtomicLong(0L)
+        private val publicationLock = Any()
 
         /** 简便派生：是否在跑（Running 状态）。UI 顶栏 chip 用它显示 spinner。 */
         val isRunning: StateFlow<Boolean> = MutableStateFlow(false).also { running ->
@@ -113,7 +120,9 @@ class CheckSourceService : Service() {
          * 仍在 _results 里可供 UI 角标 / 列表展示。
          */
         fun markStateIdle() {
-            _state.value = State.Idle
+            synchronized(publicationLock) {
+                _state.value = State.Idle
+            }
         }
 
         /**
@@ -122,8 +131,10 @@ class CheckSourceService : Service() {
          * 是空状态。
          */
         fun clear() {
-            _state.value = State.Idle
-            _results.value = emptyMap()
+            synchronized(publicationLock) {
+                _state.value = State.Idle
+                _results.value = emptyMap()
+            }
         }
     }
 
@@ -139,6 +150,7 @@ class CheckSourceService : Service() {
 
     /** 当前跑批 Job —— ACTION_STOP 通过它 cancel；新跑批前 cancel 旧的。 */
     private var checkJob: Job? = null
+    @Volatile private var currentBatchId: Long = 0L
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -153,89 +165,140 @@ class CheckSourceService : Service() {
                 val urls = intent.getStringArrayListExtra(EXTRA_SOURCE_URLS).orEmpty()
                 if (urls.isEmpty()) {
                     AppLog.warn("CheckSourceSvc", "ACTION_START with empty url list, ignoring")
-                    stopSelf()
+                    stopSelfResult(startId)
                     return START_NOT_STICKY
                 }
                 startForegroundNotification(text = "准备校验...", current = 0, total = urls.size)
-                startCheck(urls)
+                startCheck(urls, startId)
             }
             ACTION_STOP -> {
-                checkJob?.cancel()
+                val oldJob = synchronized(publicationLock) {
+                    currentBatchId = nextBatchId.incrementAndGet()
+                    val old = checkJob
+                    checkJob = null
+                    _state.value = State.Idle
+                    old
+                }
+                oldJob?.cancel()
                 // 取消时**保留 _results** —— 用户决策 2026-05-21：半截校验结果有用
                 // （用户可决定是否删已确认的失效源）。仅 state→Idle 让 UI 停 spinner。
                 // 关弹窗 / 删完源时 ViewModel 会显式调 clear() 把 _results 清掉，
                 // 防止重进界面重弹 dialog。
-                _state.value = State.Idle
-                stopSelf()
+                stopSelfResult(startId)
             }
         }
         return START_NOT_STICKY
     }
 
-    private fun startCheck(sourceUrls: List<String>) {
-        // 先 cancel 旧任务（用户在校验过程中又点一次"全部校验"的防御）
-        checkJob?.cancel()
-        // 新跑批：清掉上次结果，避免角标显示成"上次失效列表"
-        _results.value = emptyMap()
-        _state.value = State.Running(total = sourceUrls.size, done = 0)
+    private fun startCheck(sourceUrls: List<String>, startId: Int) {
+        val batchId = nextBatchId.incrementAndGet()
+        val oldJob = synchronized(publicationLock) {
+            // Invalidate the old generation before cancelling it, so a late callback from the
+            // previous batch cannot publish one more progress/result emission.
+            currentBatchId = batchId
+            val old = checkJob
+            checkJob = null
+            // 新跑批：清掉上次结果，避免角标显示成"上次失效列表"
+            _results.value = emptyMap()
+            _state.value = State.Running(total = sourceUrls.size, done = 0, batchId = batchId)
+            old
+        }
+        oldJob?.cancel()
 
-        checkJob = serviceScope.launch {
-            runCatching {
-                val sources = sourceDao.getEnabledSourcesList()
-                    .filter { it.bookSourceUrl in sourceUrls }
-                if (sources.isEmpty()) {
-                    AppLog.warn("CheckSourceSvc", "No enabled sources matched: $sourceUrls")
-                    _state.value = State.Done(total = 0, invalidCount = 0)
-                    return@runCatching
+        val newJob = serviceScope.launch { runBatch(sourceUrls, batchId, startId) }
+        synchronized(publicationLock) {
+            if (currentBatchId == batchId) {
+                checkJob = newJob
+            } else {
+                newJob.cancel()
+            }
+        }
+    }
+
+    private fun isCurrentBatch(batchId: Long): Boolean = currentBatchId == batchId
+
+    private suspend fun runBatch(sourceUrls: List<String>, batchId: Long, startId: Int) {
+        val parentJob = coroutineContext[Job]
+        val persistJob = SupervisorJob(parentJob)
+        val persistScope = CoroutineScope(coroutineContext + persistJob)
+        try {
+            val sources = sourceDao.getEnabledSourcesList()
+                .filter { it.bookSourceUrl in sourceUrls }
+            if (sources.isEmpty()) {
+                synchronized(publicationLock) {
+                    if (isCurrentBatch(batchId)) {
+                    _state.value = State.Done(total = 0, invalidCount = 0, batchId = batchId)
+                    }
                 }
+                return
+            }
 
-                var doneCount = 0
-                // 并发 12：1000 源 × 15s 平均 ÷ 12 ≈ 21 分钟（原 4 并发 ≈ 60 分钟）。
-                // 网络-bound，OkHttp 全局连接池能撑 64 并发，12 安全且 3x 提速。
-                CheckSource.checkAll(sources, concurrency = 12) { _, result ->
-                    // onResult 在子协程里被调，每完成一源触发一次。
-                    doneCount++
-                    _results.update { it + (result.sourceUrl to result) }
-                    _state.value = State.Running(total = sources.size, done = doneCount)
-                    updateNotification(
-                        text = "$doneCount / ${sources.size}：${result.sourceName.take(24)}",
-                        current = doneCount,
-                        total = sources.size,
-                    )
-                    // 持久化校验结果到 BookSource 行（errorMsg / lastCheckTime），让角标
-                    // 在重启后仍可见。`onResult` 是 [CheckSource.checkAll] 的非 suspend
-                    // 回调（合约如此 — 见 CheckSource.kt:113），所以这里 spawn 一个子协程
-                    // 走 IO 写库，不能直接调 suspend 的 dao.updateCheckResult。
-                    //
-                    // 用 dao.updateCheckResult（UPDATE）而不是 insert(REPLACE)：
-                    // 校验过程中用户可能从 UI 手动删源，REPLACE 会把已删除的源复活
-                    // （Daos.kt:212 注释详述）。UPDATE 对不存在的行 0 影响，行为更安全且 IO 更小。
-                    serviceScope.launch {
-                        runCatching {
-                            sourceDao.updateCheckResult(
-                                url = result.sourceUrl,
-                                errorMsg = if (result.isValid) null else result.error,
-                                ts = System.currentTimeMillis(),
-                            )
-                        }.onFailure {
-                            AppLog.warn(
-                                "CheckSourceSvc",
-                                "persist failed for ${result.sourceUrl}: ${it.message?.take(120)}",
-                            )
+            val batchResults = LinkedHashMap<String, CheckSource.CheckResult>()
+            var doneCount = 0
+            // checkAll serializes this callback too, while the lock protects future callers
+            // and keeps state/result/notification updates one atomic progress publication.
+            CheckSource.checkAll(sources, concurrency = 12) { _, result ->
+                synchronized(publicationLock) {
+                    if (isCurrentBatch(batchId)) {
+                        doneCount += 1
+                        batchResults[result.sourceUrl] = result
+                        _results.value = batchResults.toMap()
+                        _state.value = State.Running(total = sources.size, done = doneCount, batchId = batchId)
+                        updateNotification(
+                            text = "$doneCount / ${sources.size}：${result.sourceName.take(24)}",
+                            current = doneCount,
+                            total = sources.size,
+                        )
+                        // Child persistence is attached to this batch's parent job. Cancelling
+                        // or replacing a batch therefore cannot leave old writes running.
+                        persistScope.launch {
+                            try {
+                                sourceDao.updateCheckResult(
+                                    url = result.sourceUrl,
+                                    errorMsg = if (result.isValid) null else result.error,
+                                    ts = System.currentTimeMillis(),
+                                )
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (e: Exception) {
+                                AppLog.warn(
+                                    "CheckSourceSvc",
+                                    "persist failed for ${result.sourceUrl}: ${e.message?.take(120)}",
+                                )
+                            }
                         }
                     }
                 }
-
-                val invalid = _results.value.values.count { !it.isValid }
-                _state.value = State.Done(total = sources.size, invalidCount = invalid)
-                AppLog.info("CheckSourceSvc", "Check done: ${sources.size} total, $invalid invalid")
-            }.onFailure {
-                AppLog.error("CheckSourceSvc", "Check batch failed", it)
-                _state.value = State.Done(total = sourceUrls.size, invalidCount = -1)
             }
-            // 跑完（成功 / 失败 / 被 cancel）都退出 service。给 UI 2 秒看到 Done 状态再走。
-            kotlinx.coroutines.delay(2_000)
-            stopSelf()
+            persistJob.children.toList().joinAll()
+
+            synchronized(publicationLock) {
+            if (isCurrentBatch(batchId)) {
+                val invalid = batchResults.values.count { !it.isValid }
+                _state.value = State.Done(total = sources.size, invalidCount = invalid, batchId = batchId)
+                AppLog.info("CheckSourceSvc", "Check done: ${sources.size} total, $invalid invalid")
+            }
+            }
+        } catch (cancelled: CancellationException) {
+            synchronized(publicationLock) {
+                if (isCurrentBatch(batchId)) _state.value = State.Idle
+            }
+            throw cancelled
+        } catch (e: Exception) {
+            AppLog.error("CheckSourceSvc", "Check batch failed", e)
+            synchronized(publicationLock) {
+            if (isCurrentBatch(batchId)) {
+                _state.value = State.Done(total = sourceUrls.size, invalidCount = -1, batchId = batchId)
+            }
+            }
+        } finally {
+            persistJob.cancel()
+            val shouldDelay = synchronized(publicationLock) { isCurrentBatch(batchId) }
+            if (shouldDelay && coroutineContext.isActive) {
+                kotlinx.coroutines.delay(2_000)
+                val shouldStop = synchronized(publicationLock) { isCurrentBatch(batchId) }
+                if (shouldStop) stopSelfResult(startId)
+            }
         }
     }
 
@@ -284,13 +347,19 @@ class CheckSourceService : Service() {
     }
 
     override fun onDestroy() {
-        checkJob?.cancel()
+        val oldJob = synchronized(publicationLock) {
+            currentBatchId = nextBatchId.incrementAndGet()
+            val old = checkJob
+            checkJob = null
+            if (_state.value !is State.Done) {
+                _state.value = State.Idle
+            }
+            old
+        }
+        oldJob?.cancel()
         serviceScope.cancel()
         // 清状态：下次 UI 拿到的就是 Idle，避免显示"已完成"残留
         // —— 但保留 _results 让 UI 能继续展示本轮结果到用户主动刷新（与参照实现一致）
-        if (_state.value !is State.Done) {
-            _state.value = State.Idle
-        }
         super.onDestroy()
     }
 }

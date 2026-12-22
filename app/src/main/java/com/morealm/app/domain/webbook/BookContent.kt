@@ -2,16 +2,26 @@ package com.morealm.app.domain.webbook
 
 import com.morealm.app.core.log.AppLog
 import com.morealm.app.domain.analyzeRule.AnalyzeRule
+import com.morealm.app.domain.analyzeRule.AnalyzeRule.Companion.setChapter
 import com.morealm.app.domain.analyzeRule.AnalyzeRule.Companion.setCoroutineContext
 import com.morealm.app.domain.analyzeRule.AnalyzeRule.Companion.setNextChapterUrl
 import com.morealm.app.domain.analyzeRule.AnalyzeUrl
 import com.morealm.app.domain.analyzeRule.HtmlFormatter
+import com.morealm.app.domain.analyzeRule.RuleDataInterface
+import com.morealm.app.domain.entity.BookChapter
 import com.morealm.app.domain.entity.BookSource
 import com.morealm.app.domain.entity.rule.ContentRule
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import org.apache.commons.text.StringEscapeUtils
 import org.jsoup.Jsoup
 import java.net.URL
+import java.util.Collections
 import kotlin.coroutines.coroutineContext
 
 /**
@@ -35,13 +45,17 @@ object BookContent {
         redirectUrl: String,
         body: String?,
         nextChapterUrl: String? = null,
+        book: RuleDataInterface? = null,
+        chapter: BookChapter? = null,
     ): String {
         if (body.isNullOrBlank()) {
             AppLog.warn(TAG, "empty body for ${bookSource.bookSourceName}: $baseUrl")
             return ""
         }
         return try {
-            doAnalyze(bookSource, baseUrl, redirectUrl, body, nextChapterUrl)
+            doAnalyze(bookSource, baseUrl, redirectUrl, body, nextChapterUrl, book, chapter)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (e: Exception) {
             AppLog.warn(
                 TAG,
@@ -57,58 +71,151 @@ object BookContent {
         redirectUrl: String,
         body: String,
         nextChapterUrl: String?,
+        book: RuleDataInterface?,
+        chapter: BookChapter?,
     ): String {
         val contentList = arrayListOf<String>()
-        val nextUrlList = arrayListOf(redirectUrl)
+        val visitedPageUrls: MutableSet<String> =
+            Collections.synchronizedSet(linkedSetOf(canonicalUrl(redirectUrl)))
         val contentRule = bookSource.getContentRule()
-        val analyzeRule = AnalyzeRule(null, bookSource)
+        val analyzeRule = AnalyzeRule(book, bookSource)
         analyzeRule.setContent(body, baseUrl)
         analyzeRule.setRedirectUrl(redirectUrl)
         analyzeRule.setCoroutineContext(coroutineContext)
+        analyzeRule.setChapter(chapter)
         analyzeRule.setNextChapterUrl(nextChapterUrl)
         coroutineContext.ensureActive()
 
-        var contentData = analyzeContentPage(baseUrl, redirectUrl, body, contentRule, bookSource, nextChapterUrl)
+        val contentData = analyzeContentPage(
+            baseUrl,
+            redirectUrl,
+            body,
+            contentRule,
+            bookSource,
+            nextChapterUrl,
+            book,
+            chapter,
+            includeNextUrl = true,
+        )
         contentList.add(contentData.first)
 
-        if (contentData.second.size == 1) {
-            var nextUrl = contentData.second[0]
-            while (nextUrl.isNotEmpty() && !nextUrlList.contains(nextUrl)) {
-                if (!nextChapterUrl.isNullOrEmpty() &&
-                    AnalyzeRule.getAbsoluteURL(redirectUrl, nextUrl) ==
-                    AnalyzeRule.getAbsoluteURL(redirectUrl, nextChapterUrl)
-                ) break
-                nextUrlList.add(nextUrl)
+        val initialNextUrls = contentData.second
+            .filter { shouldVisitPage(it, redirectUrl, nextChapterUrl, visitedPageUrls) }
+            .distinctBy(::canonicalUrl)
+        if (initialNextUrls.size == 1) {
+            var nextUrl = initialNextUrls.first()
+            while (nextUrl.isNotEmpty()) {
+                visitedPageUrls.add(canonicalUrl(nextUrl))
                 coroutineContext.ensureActive()
                 try {
-                    val analyzeUrl = AnalyzeUrl(mUrl = nextUrl, source = bookSource, coroutineContext = coroutineContext)
-                    val res = analyzeUrl.getStrResponseAwait(
+                    val analyzeUrl = AnalyzeUrl(
+                        mUrl = nextUrl,
+                        baseUrl = nextUrl,
+                        source = bookSource,
+                        ruleData = book,
+                        chapter = chapter,
+                        nextChapterUrl = nextChapterUrl,
+                        coroutineContext = coroutineContext,
+                    )
+                    val res = WebBook.fetchWithLoginCheck(
+                        analyzeUrl = analyzeUrl,
+                        bookSource = bookSource,
                         jsStr = contentRule.webJs,
                         sourceRegex = contentRule.sourceRegex,
                     )
+                    val requestedCanonical = canonicalUrl(nextUrl)
+                    val responseCanonical = canonicalUrl(res.url)
+                    if (responseCanonical != requestedCanonical &&
+                        !visitedPageUrls.add(responseCanonical)
+                    ) {
+                        break
+                    }
                     val nextBody = res.body
                     if (nextBody.isNullOrBlank()) {
                         AppLog.warn(TAG, "next-content-page empty body: $nextUrl")
                         break
                     }
-                    contentData = analyzeContentPage(nextUrl, res.url, nextBody, contentRule, bookSource, nextChapterUrl)
-                    nextUrl = if (contentData.second.isNotEmpty()) contentData.second[0] else ""
-                    contentList.add(contentData.first)
+                    val nextData = analyzeContentPage(
+                        res.url,
+                        res.url,
+                        nextBody,
+                        contentRule,
+                        bookSource,
+                        nextChapterUrl,
+                        book,
+                        chapter,
+                        includeNextUrl = true,
+                    )
+                    contentList.add(nextData.first)
+                    nextUrl = nextData.second.firstOrNull()?.takeIf {
+                        shouldVisitPage(it, res.url, nextChapterUrl, visitedPageUrls)
+                    }.orEmpty()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
                 } catch (e: Exception) {
                     AppLog.warn(TAG, "next-content-page fetch failed: $nextUrl: ${e.message?.take(120)}")
                     break
                 }
             }
+        } else if (initialNextUrls.size > 1) {
+            initialNextUrls.forEach { visitedPageUrls.add(canonicalUrl(it)) }
+            contentList += fetchAdditionalPages(
+                urls = initialNextUrls,
+                contentRule = contentRule,
+                bookSource = bookSource,
+                nextChapterUrl = nextChapterUrl,
+                book = book,
+                chapter = chapter,
+                visited = visitedPageUrls,
+            )
         }
+
+        // The legacy protocol has a secondary content rule. For a normal text source
+        // retain the extracted value after the main page content. Audio/video sources
+        // have their own metadata channels and must not be folded into reader text.
+        contentRule.subContent?.takeIf { it.isNotBlank() }
+            ?.let { subRule ->
+                if (bookSource.bookSourceType == 0) {
+                    val subAnalyze = AnalyzeRule(book, bookSource)
+                    subAnalyze.setContent(body, baseUrl)
+                    subAnalyze.setRedirectUrl(redirectUrl)
+                    subAnalyze.setCoroutineContext(coroutineContext)
+                    subAnalyze.setChapter(chapter)
+                    runCatching {
+                        subAnalyze.getString(subRule, unescape = false)
+                    }.onFailure {
+                        if (it is CancellationException) throw it
+                        AppLog.warn(TAG, "subContent rule failed: ${it.message?.take(120)}")
+                    }.getOrNull()?.takeIf { it.isNotBlank() }?.let(contentList::add)
+                }
+            }
 
         var contentStr = contentList.joinToString("\n")
         val replaceRegex = contentRule.replaceRegex
         if (!replaceRegex.isNullOrEmpty()) {
             contentStr = try {
                 analyzeRule.getString(replaceRegex, contentStr)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (e: Exception) {
                 AppLog.warn(TAG, "replaceRegex failed: ${e.message?.take(120)}")
                 contentStr
+            }
+        }
+
+        // Some sources expose the authoritative chapter title only in the
+        // content page. Keep the mutable chapter object in sync so the reader
+        // and chapter DAO can persist the same title after this call returns.
+        contentRule.title?.takeIf { it.isNotBlank() }?.let { titleRule ->
+            chapter?.let { currentChapter ->
+                runCatching {
+                    analyzeRule.getString(titleRule)
+                }.onFailure {
+                    if (it is CancellationException) throw it
+                    AppLog.warn(TAG, "title rule failed: ${it.message?.take(120)}")
+                }.getOrNull()?.takeIf { it.isNotBlank() }?.let { title ->
+                    currentChapter.title = title
+                }
             }
         }
         return contentStr
@@ -121,17 +228,23 @@ object BookContent {
         contentRule: ContentRule,
         bookSource: BookSource,
         nextChapterUrl: String?,
+        book: RuleDataInterface?,
+        chapter: BookChapter?,
+        includeNextUrl: Boolean,
     ): Pair<String, List<String>> {
         return try {
-            val analyzeRule = AnalyzeRule(null, bookSource)
+            val analyzeRule = AnalyzeRule(book, bookSource)
             analyzeRule.setContent(body, baseUrl)
             analyzeRule.setCoroutineContext(coroutineContext)
             analyzeRule.setRedirectUrl(redirectUrl)
+            analyzeRule.setChapter(chapter)
             analyzeRule.setNextChapterUrl(nextChapterUrl)
 
             val nextUrlList = arrayListOf<String>()
             var content = try {
                 analyzeRule.getString(contentRule.content, unescape = false)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (e: Exception) {
                 AppLog.warn(TAG, "content rule failed: ${e.message?.take(120)}")
                 ""
@@ -169,20 +282,114 @@ object BookContent {
                 }
             }
             val nextUrlRule = contentRule.nextContentUrl
-            if (!nextUrlRule.isNullOrEmpty()) {
+            if (includeNextUrl && !nextUrlRule.isNullOrEmpty()) {
                 try {
                     analyzeRule.getStringList(nextUrlRule, isUrl = true)?.let {
                         nextUrlList.addAll(it)
                     }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
                 } catch (e: Exception) {
                     AppLog.warn(TAG, "nextContentUrl rule failed: ${e.message?.take(120)}")
                 }
             }
             Pair(content, nextUrlList)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (e: Exception) {
             AppLog.warn(TAG, "analyzeContentPage failed: ${e.message?.take(120)}")
             Pair("", emptyList())
         }
+    }
+
+    /** Fetch independent content pages with a small bounded fan-out, preserving URL order. */
+    private suspend fun fetchAdditionalPages(
+        urls: List<String>,
+        contentRule: ContentRule,
+        bookSource: BookSource,
+        nextChapterUrl: String?,
+        book: RuleDataInterface?,
+        chapter: BookChapter?,
+        visited: MutableSet<String>,
+    ): List<String> {
+        val semaphore = Semaphore(4)
+        return coroutineScope {
+            urls.map { url ->
+                async {
+                    semaphore.withPermit {
+                        try {
+                            val analyzeUrl = AnalyzeUrl(
+                                mUrl = url,
+                                baseUrl = url,
+                                source = bookSource,
+                                ruleData = book,
+                                chapter = chapter,
+                                nextChapterUrl = nextChapterUrl,
+                                coroutineContext = coroutineContext,
+                            )
+                            val response = WebBook.fetchWithLoginCheck(
+                                analyzeUrl = analyzeUrl,
+                                bookSource = bookSource,
+                                jsStr = contentRule.webJs,
+                                sourceRegex = contentRule.sourceRegex,
+                            )
+                            val requestedCanonical = canonicalUrl(url)
+                            val responseCanonical = canonicalUrl(response.url)
+                            if (responseCanonical != requestedCanonical &&
+                                !visited.add(responseCanonical)
+                            ) {
+                                ""
+                            } else {
+                            val body = response.body
+                            if (body.isNullOrBlank()) {
+                                AppLog.warn(TAG, "next-content-page empty body: $url")
+                                ""
+                            } else {
+                                analyzeContentPage(
+                                    response.url,
+                                    response.url,
+                                    body,
+                                    contentRule,
+                                    bookSource,
+                                    nextChapterUrl,
+                                    book,
+                                    chapter,
+                                    includeNextUrl = false,
+                                ).first
+                            }
+                            }
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (e: Exception) {
+                            AppLog.warn(TAG, "next-content-page fetch failed: $url: ${e.message?.take(120)}")
+                            ""
+                        }
+                    }
+                }
+            }.awaitAll().filter { it.isNotEmpty() }
+        }
+    }
+
+    private fun canonicalUrl(url: String): String {
+        val optionStart = url.indexOf(",{")
+        return (if (optionStart >= 0) url.substring(0, optionStart) else url).trim()
+    }
+
+    private fun shouldVisitPage(
+        candidate: String,
+        baseUrl: String,
+        nextChapterUrl: String?,
+        visited: Set<String>,
+    ): Boolean {
+        if (candidate.isBlank()) return false
+        val absolute = AnalyzeRule.getAbsoluteURL(baseUrl, candidate)
+        val canonical = canonicalUrl(absolute)
+        if (canonical.isBlank() || canonical in visited) return false
+        if (!nextChapterUrl.isNullOrBlank()) {
+            val nextChapter = canonicalUrl(AnalyzeRule.getAbsoluteURL(baseUrl, nextChapterUrl))
+            if (canonical == nextChapter) return false
+        }
+        return true
     }
 
     /** 仅在书源正文规则拉空时探测常见正文容器，保留内部图片交给统一格式化管线处理。 */

@@ -1,5 +1,5 @@
 {
-  "_comment": "MoRealm 更新检查 manifest。App 通过 jsdelivr CDN (https://cdn.jsdelivr.net/gh/keys-cherish/morealm-reader@main/update.json) 拉取本文件做版本检查，免 GitHub API 限流；失败 fallback 到 GitHub Releases API。每次发版需要更新本文件并 commit 到 main。",
+  "_comment": "MoRealm 更新清单。发版后同步 dev 的 update.json，应用通过 https://cdn.jsdelivr.net/gh/keys-cherish/morealm-reader@dev/update.json 检查更新，失败时回退到 GitHub Releases API。",
   "latestVersion": "2.1",
   "tagName": "v2.1",
   "title": "MoRealm 2.1",

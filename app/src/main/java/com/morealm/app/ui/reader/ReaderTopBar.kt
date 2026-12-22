@@ -98,8 +98,6 @@ fun ReaderTopBar(
     onMenuVisibilityChanged: (Boolean) -> Unit = {},
     onHandwriting: () -> Unit = {},
     onHandwritingLibrary: () -> Unit = {},
-    /** 顶栏「阅读设置」— 打开底部设置面板，方便用户从右上角快速进入。 */
-    onSettings: () -> Unit = {},
 ) {
     val moColors = LocalMoRealmColors.current
     var showMenu by remember { mutableStateOf(false) }
@@ -167,13 +165,13 @@ fun ReaderTopBar(
                     modifier = Modifier.size(20.dp))
             }
             IconButton(
-                onClick = onSettings,
+                onClick = onSearch,
                 modifier = Modifier.semantics {
-                    contentDescription = "阅读设置"
+                    contentDescription = "书内搜索"
                     role = Role.Button
                 },
             ) {
-                Icon(Icons.Default.Settings, "设置",
+                Icon(Icons.Outlined.Search, "书内搜索",
                     tint = MaterialTheme.colorScheme.onSurface,
                     modifier = Modifier.size(20.dp))
             }
@@ -196,11 +194,6 @@ fun ReaderTopBar(
                     showMenu = false
                     onMenuVisibilityChanged(false)
                 }) {
-                    DropdownMenuItem(
-                        text = { Text("搜索") },
-                        leadingIcon = { Icon(Icons.Outlined.Search, null) },
-                        onClick = { showMenu = false; onMenuVisibilityChanged(false); onSearch() },
-                    )
                     DropdownMenuItem(
                         text = { Text("替换/净化") },
                         leadingIcon = { Icon(Icons.Default.FindReplace, null) },

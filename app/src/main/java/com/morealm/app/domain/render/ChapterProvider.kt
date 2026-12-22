@@ -496,29 +496,7 @@ class ChapterProvider(
          */
         direction: ReadingDirection = ReadingDirection.VERTICAL_RL,
     ) {
-        // ── 几何 ───────────────────────────────────────────────────────────
-        // charYStep：列内每字 Y 步进 = 字号 × 1.5。
-        //   原值是 contentPaintTextHeight (≈textSize*1.2) 偏紧，字与字之间几乎贴着，
-        //   对照传统日文 / 古典中文竖排（明朝体活字印刷间距 ~50% 字高）调到 *1.5。
-        //
-        // columnXStep：列与列的 X 步进 = 字号 × 1.7。
-        //   原值 *1.1 太紧 —— 列宽刚好放下一个字符宽，相邻列字符紧贴。
-        //   *1.7 给出约 70% 列间距 + 字符自身 100% 宽 = 接近商业阅读器的宽松感。
-        //
-        // 调大间距会让一页字数下降（charsPerColumn / columnsPerPage 都减小），
-        // 章节总页数同比上升。但「读起来不挤」远比「页数少」对竖排体验更重要。
-        // 用户如果觉得太松，可以反过来调小这两个常数；目前没暴露设置项。
-        // 竖排沿用阅读设置的语义：letterSpacing 控制列内字距，lineHeight 控制列间距。
-        // 两者都按字号换算，字号变化后几何同比例重排，不再依赖固定 1.5/1.7 常量。
-        val charYStep: Float = contentPaint.textSize *
-            (1f + contentPaint.letterSpacing).coerceIn(0.8f, 2f)
-        val columnXStep: Float = contentPaint.textSize * lineSpacingExtra.coerceIn(1f, 3f)
-        val charsPerColumn: Int = (visibleHeight / charYStep).toInt().coerceAtLeast(1)
-        val columnsPerPage: Int = (visibleWidth / columnXStep).toInt().coerceAtLeast(1)
-        val pageWidth: Float = viewWidth.toFloat()
         val stringBuilder = StringBuilder()
-
-        // 内部辅助：完成一页时的处理（与横排 finalizePage 等价）
         fun finalizePage(page: TextPage) {
             cancelCheck?.invoke()
             page.index = textPages.indexOf(page)
@@ -529,131 +507,119 @@ class ChapterProvider(
             page.paddingTop = drawPaddingTop
             page.isCompleted = true
             page.textChapter = textChapter
-            // 竖排不需要 upLinesPosition（那是横排的"剩余空间均分到 line gap"对齐手段，
-            // 竖排里"剩余 X 空间"应该让最左列右移居中，但 Phase 2 简化为留白即可——
-            // 用户视觉上是"右起一栏栏排满，剩下左侧留白"，不影响阅读）。
             textChapter.addPage(page)
             channel?.trySend(page)
             onPageReady?.invoke(page.index, page)
         }
-
-        // ── 解析段落 ──（与横排共享 parseHtmlParagraphs / normalizeParagraph） ──
-        // P3-5b Phase 3 修复同步：BLOCK_STYLE_MARKER 存在时强制走 parseHtmlParagraphs（详 L249 注释）
-        val isHtml = content.trimStart().let {
-            it.startsWith("<") && (it.contains("<p") || it.contains("<div") || it.contains("<img"))
-        } || content.contains(StructuredChapterContent.BLOCK_STYLE_MARKER)
-        val rawParagraphs = if (isHtml) parseHtmlParagraphs(content) else {
-            parsePlainTextParagraphs(content)
-        }
-        // 与横排 layoutInternal 同款：剥掉所有正文 h 标题段 + 剥掉拆段普通 <p> 形式的
-        // 重复 title 文本。详细思路见横排同步注释。
-        val paragraphs = stripDuplicateTitleSegments(
-            rawParagraphs.filterNot { it.isChapterTitle },
-            title,
-        )
-        val contentProvidesChapterTitle = paragraphs.firstOrNull()?.let { first ->
-            first.isChapterTitle || isSameChapterTitle(first.text, title)
-        } == true
-
-        // ── 状态机 ───
+        val isHtml = content.trimStart().startsWith("<") || content.contains("<img", ignoreCase = true) ||
+            content.contains(StructuredChapterContent.BLOCK_STYLE_MARKER)
+        val rawParagraphs = if (isHtml) parseHtmlParagraphs(content) else parsePlainTextParagraphs(content)
+        // 只去除与本章章名重复的开头段，保留正文中的其它小标题。
+        val paragraphs = stripDuplicateTitleSegments(rawParagraphs, title)
         var currentPage = TextPage()
         textPages.add(currentPage)
-        var columnIdxFromRight = 0
+        var usedWidth = 0f
         var paragraphNum = 0
         var chapterPosition = 0
 
-        fun startNewColumn(isTitle: Boolean): TextLine {
-            val col = TextLine(isTitle = isTitle, isLeftLine = true)
-            col.paragraphNum = paragraphNum
-            col.chapterPosition = chapterPosition
-            // 几何：
-            //   VERTICAL_RL — 第 0 列贴右边界 paddingRight，往左推进（日式 / 古典）
-            //   VERTICAL_LR — 第 0 列贴左边界 paddingLeft，往右推进（章节标题在左 / 正文在右）
-            val columnLeftX = if (direction == ReadingDirection.VERTICAL_LR) {
-                paddingLeft + columnIdxFromRight * columnXStep
-            } else {
-                pageWidth - paddingRight - (columnIdxFromRight + 1) * columnXStep
-            }
-            col.columnLeftX = columnLeftX
-            col.columnRightX = columnLeftX + columnXStep
-            // lineTop / lineBottom 仍是 Y——竖排里整列共享同一个 Y 范围（= 正文区上下边界）。
-            // lineBase 在竖排没有"基线"概念，给个合理近似值供 isTouchY 等横排兼容代码使用。
-            col.lineTop = paddingTop.toFloat()
-            col.lineBase = paddingTop + charYStep
-            col.lineBottom = (paddingTop + visibleHeight).toFloat()
-            return col
+        fun nextPage() {
+            currentPage.text = stringBuilder.toString()
+            finalizePage(currentPage)
+            stringBuilder.setLength(0)
+            currentPage = TextPage()
+            textPages.add(currentPage)
+            usedWidth = 0f
         }
 
-        // 把一段文字按列切片填入页面。columnsPerPage 用完则起新页继续填这段的剩余。
         fun layoutParagraphText(text: String, isTitle: Boolean) {
-            if (text.isEmpty()) return
-            cancelCheck?.invoke()
-            var idx = 0
-            while (idx < text.length) {
-                val col = startNewColumn(isTitle)
-                var charsInColumn = 0
-                var y = paddingTop.toFloat()
-                while (idx < text.length && charsInColumn < charsPerColumn) {
-                    val ch = text[idx]
-                    if (isZeroWidthChar(ch)) {
-                        idx++
-                        chapterPosition++
-                        continue
-                    }
-                    col.addColumn(
-                        TextColumn(charData = ch.toString(), start = y, end = y + charYStep),
-                    )
-                    col.text += ch
-                    stringBuilder.append(ch)
-                    idx++
-                    chapterPosition++
-                    charsInColumn++
-                    y += charYStep
+            if (text.isBlank()) return
+            val paint = if (isTitle) titlePaint else contentPaint
+            // 排版和绘制用同一支 paint：标题放大后，字格和列宽也同步增大。
+            val stepY = paint.textSize * (1f + paint.letterSpacing).coerceIn(0.8f, 2f)
+            val columnWidth = (paint.textSize * lineSpacingExtra.coerceIn(1f, 3f)).coerceAtMost(visibleWidth.toFloat())
+            val charsPerColumn = (visibleHeight / stepY).toInt().coerceAtLeast(1)
+            var index = 0
+            while (index < text.length) {
+                cancelCheck?.invoke()
+                if (usedWidth + columnWidth > visibleWidth && currentPage.lines.isNotEmpty()) nextPage()
+                val left = if (direction == ReadingDirection.VERTICAL_LR) paddingLeft + usedWidth
+                    else viewWidth - paddingRight - usedWidth - columnWidth
+                val line = TextLine(isTitle = isTitle, isLeftLine = true).apply {
+                    this.paragraphNum = paragraphNum
+                    this.chapterPosition = chapterPosition
+                    columnLeftX = left
+                    columnRightX = left + columnWidth
+                    lineTop = paddingTop.toFloat()
+                    lineBase = paddingTop + stepY
+                    lineBottom = (paddingTop + visibleHeight).toFloat()
                 }
-                if (col.columns.isNotEmpty()) {
-                    currentPage.addLine(col)
-                    columnIdxFromRight++
-                    val isParaEnd = idx >= text.length
-                    if (isParaEnd) {
-                        col.isParagraphEnd = true
-                        chapterPosition++  // implicit '\n'
+                var count = 0
+                var y = paddingTop.toFloat()
+                while (index < text.length && count < charsPerColumn) {
+                    val codePoint = text.codePointAt(index)
+                    val charCount = Character.charCount(codePoint)
+                    val glyph = text.substring(index, index + charCount)
+                    index += charCount
+                    chapterPosition += charCount
+                    if (glyph.length == 1 && isZeroWidthChar(glyph[0])) continue
+                    line.addColumn(TextColumn(charData = glyph, start = y, end = y + stepY))
+                    line.text += glyph
+                    stringBuilder.append(glyph)
+                    count++
+                    y += stepY
+                }
+                if (line.columns.isNotEmpty()) {
+                    currentPage.addLine(line)
+                    usedWidth += columnWidth
+                    if (index >= text.length) {
+                        line.isParagraphEnd = true
+                        chapterPosition++
                         stringBuilder.append('\n')
                     }
-                    if (columnIdxFromRight >= columnsPerPage) {
-                        currentPage.text = stringBuilder.toString()
-                        finalizePage(currentPage)
-                        stringBuilder.setLength(0)
-                        currentPage = TextPage()
-                        textPages.add(currentPage)
-                        columnIdxFromRight = 0
-                    }
-                } else {
-                    // col 完全空（text 全是 zero-width chars）——退出避免死循环
-                    break
                 }
             }
         }
 
-        // ── 标题块 ──
-        // titleMode==2 / contentProvidesChapterTitle / omitChapterTitleBlock 跟横排同语义：
-        // 不画标题块，直接进正文。
-        if (titleMode != 2 && !contentProvidesChapterTitle && !omitChapterTitleBlock && title.isNotBlank()) {
+        if (titleMode != 2 && !omitChapterTitleBlock && title.isNotBlank()) {
+            usedWidth += contentPaint.textSize * titleTopSpacing / 10f
             paragraphNum++
-            layoutParagraphText(title, isTitle = true)
+            layoutParagraphText(title, true)
+            usedWidth += contentPaint.textSize * titleBottomSpacing / 10f
         }
-
-        // ── 正文段落 ──
         for (paragraph in paragraphs) {
             cancelCheck?.invoke()
-            // 空行分隔段：竖排暂不表达（空列的 x 定位与 page.addLine 语义耦合，
-            // 风险大于收益），维持跳过 = 旧行为。横排已渲染成一行高留白。
-            if (paragraph.isBlankSeparator) continue
+            if (paragraph.isBlankSeparator) {
+                usedWidth += contentPaint.textSize
+                continue
+            }
+            if (paragraphNum > 0) usedWidth += contentPaint.textSize * paragraphSpacing.coerceAtLeast(0) / 10f
             paragraphNum++
-            // 段首加 paragraphIndent（"　　"两个全角空格）——竖排里就是
-            // 列顶部留两格空白，跟横排"行首缩进"等价的视觉暗示。chapterTitle 段不加。
-            val paraText = if (paragraph.isChapterTitle) paragraph.text
-                           else paragraphIndent + paragraph.text
-            layoutParagraphText(paraText, isTitle = paragraph.isChapterTitle)
+            // normalizeParagraph 已经统一插入缩进，这里再加会把两字缩进变为四字。
+            var textStart = 0
+            for (image in imgPattern.findAll(paragraph.text)) {
+                layoutParagraphText(paragraph.text.substring(textStart, image.range.first), paragraph.isChapterTitle)
+                if (currentPage.lines.isNotEmpty()) nextPage()
+                val src = image.groupValues[1]
+                val bitmap = ImageCache.get(src, visibleWidth)
+                val width = bitmap?.width?.toFloat() ?: visibleWidth.toFloat()
+                val height = bitmap?.height?.toFloat() ?: visibleHeight.toFloat()
+                val scale = minOf(visibleWidth / width, visibleHeight / height, 1f)
+                val drawWidth = width * scale
+                val drawHeight = height * scale
+                val left = paddingLeft + (visibleWidth - drawWidth) / 2f
+                val top = paddingTop + (visibleHeight - drawHeight) / 2f
+                currentPage.addLine(TextLine(isImage = true).apply {
+                    this.chapterPosition = chapterPosition
+                    this.paragraphNum = paragraphNum
+                    lineTop = top; lineBottom = top + drawHeight
+                    addColumn(ImageColumn(left, left + drawWidth, src, drawHeight, drawWidth))
+                })
+                chapterPosition++
+                stringBuilder.append('\uFFFC')
+                usedWidth = visibleWidth.toFloat()
+                textStart = image.range.last + 1
+            }
+            layoutParagraphText(paragraph.text.substring(textStart), paragraph.isChapterTitle)
         }
 
         // ── 收尾 ──

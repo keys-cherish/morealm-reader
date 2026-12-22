@@ -18,7 +18,12 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -26,6 +31,15 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import javax.inject.Inject
+
+private data class ThemeSyncState(
+    val systemIsDark: Boolean,
+    val followSystem: Boolean,
+    val autoDayThemeId: String,
+    val autoNightThemeId: String,
+    val activeThemeId: String?,
+    val availableThemes: List<ThemeEntity>,
+)
 
 @HiltViewModel
 class ThemeViewModel @Inject constructor(
@@ -49,6 +63,12 @@ class ThemeViewModel @Inject constructor(
      */
     private val _importMessage = MutableSharedFlow<String>(replay = 0, extraBufferCapacity = 4)
     val importMessage: SharedFlow<String> = _importMessage.asSharedFlow()
+
+    /** Last OS mode reported by the activity; context mode covers cold-start calls before composition. */
+    private val systemDarkMode = kotlinx.coroutines.flow.MutableStateFlow<Boolean?>(isSystemInNightMode())
+
+    /** Serializes automatic reconciliation with every manual theme mutation. */
+    private val themeMutationMutex = Mutex()
 
     /** Synchronously pick the correct initial theme to avoid dark→light flash.
      *  Reads from SharedPreferences (instant) instead of guessing by time. */
@@ -77,7 +97,9 @@ class ThemeViewModel @Inject constructor(
         }
     }
 
-    val activeTheme: StateFlow<ThemeEntity?> = themeRepo.getActiveTheme()
+    private val activeThemeFlow = themeRepo.getActiveTheme()
+
+    val activeTheme: StateFlow<ThemeEntity?> = activeThemeFlow
         .stateIn(viewModelScope, SharingStarted.Eagerly, initialTheme)
 
     val allThemes: StateFlow<List<ThemeEntity>> = themeRepo.getAllThemes()
@@ -111,8 +133,40 @@ class ThemeViewModel @Inject constructor(
     }
 
     init {
-        viewModelScope.launch(Dispatchers.IO) {
+        // Room's suspend DAO methods use its own query executor. Keeping the
+        // coordinator on viewModelScope also makes a mode/default event and a
+        // manual click deterministic under the lifecycle scope.
+        viewModelScope.launch {
             themeRepo.ensureBuiltinThemes()
+
+            // Preferences and the active-row flow are all triggers.  The
+            // collector still reads synchronous preference mirrors and a real
+            // DAO snapshot inside reconcile, so an old StateFlow value cannot
+            // make startup incorrectly conclude that the theme is in sync.
+            val preferenceChanges = combine(
+                followSystemTheme,
+                autoDayThemeId,
+                autoNightThemeId,
+            ) { follow, autoDay, autoNight ->
+                Triple(follow, autoDay, autoNight)
+            }
+            combine(
+                systemDarkMode.filterNotNull(),
+                preferenceChanges,
+                activeThemeFlow,
+                themeRepo.getAllThemes(),
+            ) { systemIsDark, preferences, active, availableThemes ->
+                ThemeSyncState(
+                    systemIsDark = systemIsDark,
+                    followSystem = preferences.first,
+                    autoDayThemeId = preferences.second,
+                    autoNightThemeId = preferences.third,
+                    activeThemeId = active?.id,
+                    availableThemes = availableThemes,
+                )
+            }
+                .distinctUntilChanged()
+                .collect { reconcileSystemTheme() }
         }
     }
 
@@ -125,13 +179,32 @@ class ThemeViewModel @Inject constructor(
      * 选什么就保留什么，不被系统色覆盖。
      */
     fun applySystemDarkModeIfFollowing(systemIsDark: Boolean) {
-        viewModelScope.launch(Dispatchers.IO) {
-            if (!followSystemTheme.value) return@launch
-            val current = activeTheme.value
-            val currentIsNight = current?.isNightTheme ?: true
-            if (systemIsDark == currentIsNight) return@launch
-            val targetId = resolveAutoTargetThemeId(systemIsDark)
-            themeRepo.activateTheme(targetId)
+        // Keep this method for existing activity callers.  Updating the flow
+        // also makes preference/default changes and OS changes share one
+        // serialized reconciliation path.
+        systemDarkMode.value = systemIsDark
+        viewModelScope.launch { reconcileSystemTheme() }
+    }
+
+    /** Reconcile from the actual persisted row under the mutation lock. */
+    private suspend fun reconcileSystemTheme() {
+        themeMutationMutex.withLock {
+            reconcileSystemThemeLocked()
+        }
+    }
+
+    private suspend fun reconcileSystemThemeLocked() {
+        val systemIsDark = systemDarkMode.value ?: return
+        if (!prefs.getFollowSystemThemeSync()) return
+
+        val targetId = resolveAutoTargetThemeId(systemIsDark)
+        val current = themeRepo.getActiveThemeSnapshot()
+        if (current?.id == targetId) return
+
+        themeRepo.activateTheme(targetId)
+        // A stale target should not erase the current row.  Only log an
+        // applied change after the DAO reports the requested row active.
+        if (themeRepo.getActiveThemeSnapshot()?.id == targetId) {
             AppLog.info("Theme", "Follow system → $targetId (systemDark=$systemIsDark)")
         }
     }
@@ -142,12 +215,14 @@ class ThemeViewModel @Inject constructor(
      * 按钮）不必改。
      */
     fun toggleDayNight() {
-        viewModelScope.launch(Dispatchers.IO) {
-            prefs.setFollowSystemTheme(false)
-            val current = activeTheme.value
-            val targetIsNight = current?.isNightTheme != true
-            val targetId = resolveAutoTargetThemeId(targetIsNight)
-            themeRepo.activateTheme(targetId)
+        viewModelScope.launch {
+            themeMutationMutex.withLock {
+                prefs.setFollowSystemTheme(false)
+                val current = themeRepo.getActiveThemeSnapshot()
+                val targetIsNight = current?.isNightTheme != true
+                val targetId = resolveAutoTargetThemeId(targetIsNight)
+                themeRepo.activateTheme(targetId)
+            }
         }
     }
 
@@ -161,7 +236,14 @@ class ThemeViewModel @Inject constructor(
      *  2) 用户把夜间主题误配成"日间默认"导致切日时出现深色
      */
     private suspend fun resolveAutoTargetThemeId(targetIsNight: Boolean): String {
-        val customId = if (targetIsNight) autoNightThemeId.value else autoDayThemeId.value
+        // SharedPreferences is updated before DataStore by AppPreferences, so
+        // these synchronous getters represent the newest user selection even
+        // while its Flow emission is still queued.
+        val customId = if (targetIsNight) {
+            prefs.getAutoNightThemeIdSync()
+        } else {
+            prefs.getAutoDayThemeIdSync()
+        }
         if (customId.isNotBlank()) {
             val custom = themeRepo.getThemeById(customId)
             if (custom != null && custom.isNightTheme == targetIsNight) {
@@ -173,38 +255,44 @@ class ThemeViewModel @Inject constructor(
 
     /** UI 选择器写回：用户挑了一个主题作为「白天默认」。空串 = 重置为内置默认。 */
     fun setAutoDayThemeId(id: String) {
-        viewModelScope.launch(Dispatchers.IO) {
-            prefs.setAutoDayThemeId(id)
+        viewModelScope.launch {
+            themeMutationMutex.withLock {
+                prefs.setAutoDayThemeId(id)
+                reconcileSystemThemeLocked()
+            }
         }
     }
 
     fun setAutoNightThemeId(id: String) {
-        viewModelScope.launch(Dispatchers.IO) {
-            prefs.setAutoNightThemeId(id)
+        viewModelScope.launch {
+            themeMutationMutex.withLock {
+                prefs.setAutoNightThemeId(id)
+                reconcileSystemThemeLocked()
+            }
         }
     }
 
     fun switchTheme(themeId: String) {
-        viewModelScope.launch(Dispatchers.IO) {
-            // 用户主动选具体主题 = 关掉跟随系统（同 [toggleDayNight]）。否则下次系统
-            // 切到暗色又会被覆盖回 moRealm，用户的选择失效。
-            prefs.setFollowSystemTheme(false)
-            themeRepo.activateTheme(themeId)
+        viewModelScope.launch {
+            themeMutationMutex.withLock {
+                // 用户主动选具体主题 = 关掉跟随系统（同 [toggleDayNight]）。否则下次系统
+                // 切到暗色又会被覆盖回 moRealm，用户的选择失效。
+                prefs.setFollowSystemTheme(false)
+                themeRepo.activateTheme(themeId)
+            }
         }
     }
 
     fun setFollowSystemTheme(enabled: Boolean, systemIsDark: Boolean) {
-        viewModelScope.launch(Dispatchers.IO) {
-            prefs.setFollowSystemTheme(enabled)
-            if (enabled) {
-                // 直接切主题，不经过 applySystemDarkModeIfFollowing 的 followSystemTheme.value 检查
-                // —— StateFlow 可能还没收到 DataStore 的新值，检查会误判为 false 导致 return
-                val current = activeTheme.value
-                val currentIsNight = current?.isNightTheme ?: true
-                if (systemIsDark != currentIsNight) {
-                    val targetId = resolveAutoTargetThemeId(systemIsDark)
-                    themeRepo.activateTheme(targetId)
-                    AppLog.info("Theme", "Follow system toggled ON → $targetId (systemDark=$systemIsDark)")
+        this.systemDarkMode.value = systemIsDark
+        viewModelScope.launch {
+            themeMutationMutex.withLock {
+                prefs.setFollowSystemTheme(enabled)
+                if (enabled) {
+                    // Use the same latest-row reconciliation as OS changes;
+                    // this also handles a custom default with the same light /
+                    // dark polarity as the current row.
+                    reconcileSystemThemeLocked()
                 }
             }
         }
@@ -212,52 +300,72 @@ class ThemeViewModel @Inject constructor(
 
     fun importLegacyTheme(jsonStr: String) {
         viewModelScope.launch(Dispatchers.IO) {
-            try {
-                val trimmed = jsonStr.trim()
-                if (trimmed.startsWith("[")) {
-                    // Array of 参照实现 themes — import all, activate the first
-                    val themes = themeRepo.importLegacyThemes(trimmed)
-                    if (themes.isNotEmpty()) {
-                        themeRepo.activateTheme(themes.first().id)
-                        _importMessage.emit("已导入 ${themes.size} 个主题")
-                    } else {
-                        _importMessage.emit("主题列表为空")
-                    }
-                } else {
-                    when (val result = themeRepo.importLegacyTheme(trimmed)) {
-                        is ThemeRepository.LegacyImportResult.ThemeImported ->
-                            _importMessage.emit("已导入主题：${result.theme.name}")
-                        is ThemeRepository.LegacyImportResult.ReadConfigImported -> {
-                            val base = "检测到「阅读样式配置」（非主题色配置），已转换为${result.themes.size}个主题（日 + 夜）"
-                            val msg = if (result.inaccessibleBgPaths.isNotEmpty()) {
-                                "$base；${result.inaccessibleBgPaths.size} 张背景图在 原应用沙盒内无法访问，背景色继续使用"
-                            } else base
-                            _importMessage.emit(msg)
+            themeMutationMutex.withLock {
+                try {
+                    val trimmed = jsonStr.trim()
+                    if (trimmed.startsWith("[")) {
+                        // Array of 参照实现 themes — import all, activate the first
+                        val themes = themeRepo.importLegacyThemes(trimmed)
+                        if (themes.isNotEmpty()) {
+                            disableFollowAfterManualActivation()
+                            _importMessage.emit("已导入 ${themes.size} 个主题")
+                        } else {
+                            _importMessage.emit("主题列表为空")
                         }
-                        is ThemeRepository.LegacyImportResult.Failed ->
-                            _importMessage.emit("主题导入失败：${result.message}")
+                    } else {
+                        when (val result = themeRepo.importLegacyTheme(trimmed)) {
+                            is ThemeRepository.LegacyImportResult.ThemeImported -> {
+                                disableFollowAfterManualActivation()
+                                _importMessage.emit("已导入主题：${result.theme.name}")
+                            }
+                            is ThemeRepository.LegacyImportResult.ReadConfigImported -> {
+                                disableFollowAfterManualActivation()
+                                val base = "检测到「阅读样式配置」（非主题色配置），已转换为${result.themes.size}个主题（日 + 夜）"
+                                val msg = if (result.inaccessibleBgPaths.isNotEmpty()) {
+                                    "$base；${result.inaccessibleBgPaths.size} 张背景图在 原应用沙盒内无法访问，背景色继续使用"
+                                } else base
+                                _importMessage.emit(msg)
+                            }
+                            is ThemeRepository.LegacyImportResult.Failed ->
+                                _importMessage.emit("主题导入失败：${result.message}")
+                        }
                     }
+                } catch (e: Exception) {
+                    AppLog.error("Theme", "Failed to import Legacy theme", e)
+                    _importMessage.emit("主题导入失败：${e.message ?: e::class.simpleName}")
                 }
-            } catch (e: Exception) {
-                AppLog.error("Theme", "Failed to import Legacy theme", e)
-                _importMessage.emit("主题导入失败：${e.message ?: e::class.simpleName}")
             }
         }
     }
 
     fun importCustomTheme(theme: ThemeEntity) {
-        viewModelScope.launch(Dispatchers.IO) {
-            try {
-                themeRepo.saveAndActivate(theme)
-            } catch (e: Exception) {
-                AppLog.error("Theme", "Failed to create custom theme", e)
+        viewModelScope.launch {
+            themeMutationMutex.withLock {
+                try {
+                    themeRepo.saveAndActivate(theme)
+                    disableFollowAfterManualActivation()
+                } catch (e: Exception) {
+                    AppLog.error("Theme", "Failed to create custom theme", e)
+                }
             }
         }
     }
 
+    /**
+     * A successful user initiated import/editor save activates a concrete
+     * theme. It therefore becomes a manual choice and must turn off follow
+     * mode. Callers invoke this only after activation succeeds so malformed or
+     * failed imports retain the user's previous follow setting.
+     */
+    private suspend fun disableFollowAfterManualActivation() {
+        prefs.setFollowSystemTheme(false)
+    }
+
     fun deleteCustomTheme(themeId: String) {
         viewModelScope.launch(Dispatchers.IO) {
-            themeRepo.deleteCustomTheme(themeId)
+            themeMutationMutex.withLock {
+                themeRepo.deleteCustomTheme(themeId)
+            }
         }
     }
 
@@ -354,7 +462,8 @@ class ThemeViewModel @Inject constructor(
      *  is reserved for future schema migrations; v1 is the only version today. */
     fun importThemeFromUri(uri: Uri) {
         viewModelScope.launch(Dispatchers.IO) {
-            try {
+            themeMutationMutex.withLock {
+                try {
                 val jsonText = context.contentResolver.openInputStream(uri)
                     ?.bufferedReader()?.readText() ?: return@launch
                 val trimmed = jsonText.trim()
@@ -370,12 +479,11 @@ class ThemeViewModel @Inject constructor(
                     val bundle = json.decodeFromString(
                         MoRealmThemeBundle.serializer(), trimmed
                     )
-                    val saved = bundle.themes.map { data ->
-                        val theme = data.toEntity()
-                        themeRepo.saveAndActivate(theme)
-                        theme
+                    val saved = bundle.themes.map { it.toEntity() }
+                    if (saved.isNotEmpty()) {
+                        themeRepo.saveAndActivateAll(saved)
+                        disableFollowAfterManualActivation()
                     }
-                    saved.firstOrNull()?.let { themeRepo.activateTheme(it.id) }
                     AppLog.info("Theme", "Imported MoRealm bundle (${saved.size} theme(s))")
                     return@launch
                 }
@@ -387,14 +495,20 @@ class ThemeViewModel @Inject constructor(
                 if (isLegacyArray || isLegacySingle) {
                     if (isLegacyArray) {
                         val themes = themeRepo.importLegacyThemes(trimmed)
-                        themes.firstOrNull()?.let { themeRepo.activateTheme(it.id) }
+                        if (themes.isNotEmpty()) {
+                            disableFollowAfterManualActivation()
+                        }
                         _importMessage.emit("已导入 ${themes.size} 个主题")
                     } else {
                         when (val res = themeRepo.importLegacyTheme(trimmed)) {
-                            is ThemeRepository.LegacyImportResult.ThemeImported ->
+                            is ThemeRepository.LegacyImportResult.ThemeImported -> {
+                                disableFollowAfterManualActivation()
                                 _importMessage.emit("已导入主题：${res.theme.name}")
-                            is ThemeRepository.LegacyImportResult.ReadConfigImported ->
+                            }
+                            is ThemeRepository.LegacyImportResult.ReadConfigImported -> {
+                                disableFollowAfterManualActivation()
                                 _importMessage.emit(readConfigImportedMessage(res))
+                            }
                             is ThemeRepository.LegacyImportResult.Failed ->
                                 _importMessage.emit("主题导入失败：${res.message}")
                         }
@@ -413,10 +527,14 @@ class ThemeViewModel @Inject constructor(
                     parsed.containsKey("lineSpacingExtra")
                 if (isLegacyReadConfig) {
                     when (val res = themeRepo.importLegacyTheme(trimmed)) {
-                        is ThemeRepository.LegacyImportResult.ReadConfigImported ->
+                        is ThemeRepository.LegacyImportResult.ReadConfigImported -> {
+                            disableFollowAfterManualActivation()
                             _importMessage.emit(readConfigImportedMessage(res))
-                        is ThemeRepository.LegacyImportResult.ThemeImported ->
+                        }
+                        is ThemeRepository.LegacyImportResult.ThemeImported -> {
+                            disableFollowAfterManualActivation()
                             _importMessage.emit("已导入主题：${res.theme.name}")
+                        }
                         is ThemeRepository.LegacyImportResult.Failed ->
                             _importMessage.emit("阅读样式解析失败：${res.message}")
                     }
@@ -430,11 +548,13 @@ class ThemeViewModel @Inject constructor(
                 val data = json.decodeFromString(ThemeExportData.serializer(), trimmed)
                 val theme = data.toEntity()
                 themeRepo.saveAndActivate(theme)
+                disableFollowAfterManualActivation()
                 _importMessage.emit("已导入主题：${data.name}")
                 AppLog.info("Theme", "Imported legacy theme: ${data.name}")
-            } catch (e: Exception) {
-                AppLog.error("Theme", "Import failed", e)
-                _importMessage.emit("主题导入失败：${e.message ?: e::class.simpleName}")
+                } catch (e: Exception) {
+                    AppLog.error("Theme", "Import failed", e)
+                    _importMessage.emit("主题导入失败：${e.message ?: e::class.simpleName}")
+                }
             }
         }
     }

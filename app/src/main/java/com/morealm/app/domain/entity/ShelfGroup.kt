@@ -31,4 +31,6 @@ data class ShelfGroupBook(
     val groupId: String,
     val bookId: String,
     val addedAt: Long = System.currentTimeMillis(),
+    /** 分组内归类独立于 Book.folderId，一本书在不同分组可以放入不同文件夹。 */
+    val folderId: String? = null,
 )

@@ -10,6 +10,8 @@ import com.morealm.app.core.text.sortedNaturalBy
 import com.morealm.app.core.text.sortedNaturalWith
 import com.morealm.app.domain.entity.BookGroup
 import com.morealm.app.domain.entity.ShelfGroup
+import com.morealm.app.domain.entity.ShelfGroupBook
+import com.morealm.app.domain.entity.folderSubtreeIds
 import com.morealm.app.domain.preference.AppPreferences
 import com.morealm.app.domain.repository.AutoGroupClassifier
 import com.morealm.app.domain.repository.BookRepository
@@ -278,7 +280,10 @@ class ShelfViewModel @Inject constructor(
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     /** groupId → 成员 bookId 集。全量订阅（百级行数），切 tab 零查询延迟。 */
-    val shelfGroupBookIds: StateFlow<Map<String, Set<String>>> = shelfGroupRepo.getAllRelations()
+    val shelfGroupRelations: StateFlow<List<ShelfGroupBook>> = shelfGroupRepo.getAllRelations()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val shelfGroupBookIds: StateFlow<Map<String, Set<String>>> = shelfGroupRelations
         .map { rels -> rels.groupBy({ it.groupId }, { it.bookId }).mapValues { it.value.toSet() } }
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
 
@@ -366,6 +371,13 @@ class ShelfViewModel @Inject constructor(
     val shelfViewMode: StateFlow<String> = prefs.shelfViewMode
         .stateIn(viewModelScope, SharingStarted.Eagerly, "grid")
 
+    val pagedShelfTabs: StateFlow<Set<String>> = prefs.shelfPagedTabs
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptySet())
+
+    fun setShelfPaged(tab: String, paged: Boolean) {
+        viewModelScope.launch { prefs.setShelfPaged(tab, paged) }
+    }
+
     /** 系统文件选择器下次启动位置：优先为父 document URI，也兼容旧文件 URI 与 tree URI。 */
     val lastImportLocationUri: StateFlow<String> = prefs.lastImportLocationUri
         .stateIn(viewModelScope, SharingStarted.Eagerly, "")
@@ -449,8 +461,7 @@ class ShelfViewModel @Inject constructor(
 
     fun togglePinBook(bookId: String) {
         viewModelScope.launch(Dispatchers.IO) {
-            val book = bookRepo.getById(bookId) ?: return@launch
-            bookRepo.update(book.copy(pinned = !book.pinned))
+            bookRepo.togglePinned(bookId)
         }
     }
 
@@ -461,23 +472,17 @@ class ShelfViewModel @Inject constructor(
         }
     }
 
-    fun setCustomBookCover(bookId: String, sourceUri: Uri) {
-        viewModelScope.launch(Dispatchers.IO) {
-            val book = bookRepo.getById(bookId) ?: return@launch
-            val savedUri = coverStorage.saveCover(
-                sourceUri,
-                com.morealm.app.domain.cover.CoverKind.BOOK,
-                bookId,
-            ) ?: return@launch
-            bookRepo.update(book.copy(customCoverUrl = savedUri))
-        }
-    }
+    val bookActions = ShelfBookActions(context, bookRepo, coverStorage)
 
-    fun clearCustomBookCover(bookId: String) {
-        viewModelScope.launch(Dispatchers.IO) {
-            val book = bookRepo.getById(bookId) ?: return@launch
-            coverStorage.deleteCover(com.morealm.app.domain.cover.CoverKind.BOOK, bookId)
-            bookRepo.update(book.copy(customCoverUrl = null))
+    fun setCustomBookCover(book: Book, sourceUri: Uri?, onError: () -> Unit) {
+        viewModelScope.launch {
+            try {
+                bookActions.saveCover(book, sourceUri)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                onError()
+            }
         }
     }
 
@@ -534,7 +539,9 @@ class ShelfViewModel @Inject constructor(
                 prefs.addAutoFolderIgnored(tagId)
                 AppLog.info("Shelf", "Ignoring future auto-folder for tag $tagId")
             }
-            coverStorage.deleteCover(com.morealm.app.domain.cover.CoverKind.GROUP, folderId)
+            folderSubtreeIds(groupRepo.getAllGroupsSync(), setOf(folderId)).forEach {
+                coverStorage.deleteCover(com.morealm.app.domain.cover.CoverKind.GROUP, it)
+            }
             bookRepo.deleteFolder(folderId)
             AppLog.info("Shelf", "Deleted folder: $folderId")
         }
@@ -568,7 +575,7 @@ class ShelfViewModel @Inject constructor(
      * auto: 分组同时把上一步写进 prefs 的 ignored tagId 撤掉，
      * 否则下次"立即整理"还会把分组吃掉。
      */
-    fun restoreFolders(groups: List<BookGroup>, books: List<Book>) {
+    fun restoreFolders(groups: List<BookGroup>, books: List<Book>, relations: List<ShelfGroupBook> = emptyList()) {
         if (groups.isEmpty() && books.isEmpty()) return
         viewModelScope.launch(Dispatchers.IO) {
             try {
@@ -579,6 +586,7 @@ class ShelfViewModel @Inject constructor(
                     }
                 }
                 if (books.isNotEmpty()) bookRepo.insertAll(books)
+                if (relations.isNotEmpty()) shelfGroupRepo.restoreRelations(relations)
                 AppLog.info("Shelf", "Restored ${groups.size} folders + ${books.size} books")
             } catch (e: Exception) {
                 AppLog.warn("Shelf", "Restore folders failed: ${e.message}")
@@ -588,20 +596,12 @@ class ShelfViewModel @Inject constructor(
 
     fun batchDelete(bookIds: Set<String>) {
         viewModelScope.launch(Dispatchers.IO) {
-            bookIds.forEach { id ->
-                coverStorage.deleteCover(com.morealm.app.domain.cover.CoverKind.BOOK, id)
-                bookRepo.deleteById(id)
-            }
+            bookRepo.removeWithSnapshot(bookIds).forEach { bookActions.discardCover(it) }
             AppLog.info("Shelf", "Batch deleted ${bookIds.size} books")
         }
     }
 
-    fun batchDeleteSoft(bookIds: Set<String>) {
-        viewModelScope.launch(Dispatchers.IO) {
-            bookIds.forEach { id -> bookRepo.deleteById(id) }
-            AppLog.info("Shelf", "Batch soft-deleted ${bookIds.size} books (covers retained)")
-        }
-    }
+    suspend fun batchDeleteSoft(bookIds: Set<String>): List<Book> = bookRepo.removeWithSnapshot(bookIds)
 
     fun restoreBooks(books: List<Book>) {
         if (books.isEmpty()) return
@@ -615,22 +615,28 @@ class ShelfViewModel @Inject constructor(
         }
     }
 
-    fun commitCoverDeletion(bookIds: Set<String>) {
-        if (bookIds.isEmpty()) return
+    fun commitCoverDeletion(removed: List<Book>) {
         viewModelScope.launch(Dispatchers.IO) {
-            bookIds.forEach { id ->
-                coverStorage.deleteCover(com.morealm.app.domain.cover.CoverKind.BOOK, id)
+            removed.forEach { book ->
+                if (bookRepo.getById(book.id) == null) bookActions.discardCover(book)
             }
         }
     }
 
-    fun createGroup(name: String, keywords: String = "") {
+    fun createGroup(name: String, keywords: String = "", parentId: String? = null, shelfGroupId: String? = null) {
         viewModelScope.launch(Dispatchers.IO) {
+            if (name.isBlank()) return@launch
+            if (parentId != null) {
+                val parent = groupRepo.getById(parentId) ?: return@launch
+                if (parent.shelfGroupId != shelfGroupId) return@launch
+            }
             val nextOrder = (groupRepo.getAllGroupsSync().maxOfOrNull { it.sortOrder } ?: 0) + 1
             groupRepo.insert(
                 BookGroup(
                     id = java.util.UUID.randomUUID().toString(),
-                    name = name,
+                    name = name.trim(),
+                    parentId = parentId,
+                    shelfGroupId = shelfGroupId,
                     sortOrder = nextOrder,
                     autoKeywords = keywords.takeIf { it.isNotBlank() } ?: "",
                 )
@@ -658,11 +664,19 @@ class ShelfViewModel @Inject constructor(
         }
     }
 
-    fun moveToGroup(bookIds: Set<String>, targetFolderId: String?) {
+    fun moveToGroup(bookIds: Set<String>, targetFolderId: String?, shelfGroupId: String? = null) {
         viewModelScope.launch(Dispatchers.IO) {
+            if (targetFolderId != null) {
+                val folder = groupRepo.getById(targetFolderId) ?: return@launch
+                if (folder.shelfGroupId != shelfGroupId) return@launch
+            }
+            if (shelfGroupId != null) {
+                shelfGroupRepo.moveBooks(shelfGroupId, bookIds.toList(), targetFolderId)
+                return@launch
+            }
             bookIds.forEach { id ->
                 val book = bookRepo.getById(id) ?: return@forEach
-                bookRepo.update(book.copy(folderId = targetFolderId))
+                bookRepo.changeFolder(book, targetFolderId)
             }
         }
     }

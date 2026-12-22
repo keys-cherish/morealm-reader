@@ -21,31 +21,30 @@ import kotlin.math.roundToInt
  */
 object BgImageManager {
 
-    // C3 chapter bg image：某 EPUB 这种章节级 EPUB bg image 不同章用不同图（back03/back05/p4
-    // /qmp0000 等十余张），3 张 cache 远不够 → LRU 反复 evict → 切章时 main thread 同步
-    // 解码 100-300ms → 滚动卡死（user 2026-05-22 实测 idx 12→1 连续切章累积阻塞）。
-    // 16 张覆盖该类 EPUB 常用 bg image 集合 + 用户全局 day/night/blur variant。
-    // 内存代价：1080x1848 ARGB_8888 = 8MB/张，16 张 = ~128MB。BgImageManager.onTrimMemory
-    // 在系统内存紧张时 evict 一半，最坏情况 64MB 占用，可接受。
-    private const val CACHE_SIZE = 16
+    // 以实际分配的字节计费，避免高分辨率设备上按张数缓存多张全屏大图。
+    private val budgetKiB = (Runtime.getRuntime().maxMemory() / 1024L / 12)
+        .coerceIn(8 * 1024L, 64 * 1024L).toInt()
+    private val cache = object : LruCache<String, BgEntry>(budgetKiB) {
+        override fun sizeOf(key: String, value: BgEntry): Int =
+            ((value.bitmap.allocationByteCount.toLong() + 1023L) / 1024L).toInt().coerceAtLeast(1)
+        // 被移除的图片可能仍在 Compose 当前帧使用，交给最后一个引用释放，不能主动 recycle。
+    }
 
-    private val cache = object : LruCache<String, BgEntry>(CACHE_SIZE) {
-        override fun entryRemoved(
-            evicted: Boolean,
-            key: String,
-            oldValue: BgEntry,
-            newValue: BgEntry?,
-        ) {
-            if (evicted && !oldValue.bitmap.isRecycled) {
-                oldValue.bitmap.recycle()
-            }
-        }
+    fun trimBackgrounds() {
+        cache.trimToSize(minOf(cache.size() / 2, budgetKiB / 4))
     }
 
     data class BgEntry(
         val bitmap: Bitmap,
         val meanColor: Int,
     )
+
+    private fun cacheKey(uri: String, width: Int, height: Int, blurRadius: Int) =
+        "$uri|${width}x${height}|blur$blurRadius"
+
+    // 重进阅读器时直接使用已有位图，避免先闪一帧纯色。这里只查内存，不读取文件。
+    internal fun cachedBackground(uri: String, width: Int, height: Int): BgEntry? =
+        cache.get(cacheKey(uri, width, height, 0))?.takeUnless { it.bitmap.isRecycled }
 
     /**
      * Get a background bitmap sized to (width x height), optionally blurred.
@@ -62,7 +61,7 @@ object BgImageManager {
         blurRadius: Int = 0,
     ): BgEntry? {
         if (uri.isBlank() || width <= 0 || height <= 0) return null
-        val key = "$uri|${width}x${height}|blur$blurRadius"
+        val key = cacheKey(uri, width, height, blurRadius)
         cache.get(key)?.let { entry ->
             if (!entry.bitmap.isRecycled) return entry
             cache.remove(key)

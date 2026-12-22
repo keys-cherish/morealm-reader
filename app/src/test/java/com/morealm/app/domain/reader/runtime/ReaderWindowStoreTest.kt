@@ -181,4 +181,76 @@ class ReaderWindowStoreTest {
         assertTrue(store.snapshot.previousEntry is WindowEntry.Ready)
     }
 
+    @Test
+    fun `committing next prunes old in flight previous before delayed completion`() {
+        val previous = ReadingUnitId("0")
+        val current = ReadingUnitId("1")
+        val next = ReadingUnitId("2")
+        val store = ReaderWindowStore(current)
+        store.setNeighbors(previous = previous, next = next)
+        val previousRequest = store.ensure(previous) as EnsureResult.Started
+        val nextRequest = store.ensure(next) as EnsureResult.Started
+        store.complete(next, nextRequest.requestId, artifact(next))
+
+        assertTrue(store.commitAdjacent(next))
+        assertEquals(current, store.snapshot.previous)
+        assertEquals(null, store.snapshot.next)
+        assertTrue(store.snapshot.currentEntry is WindowEntry.Ready)
+        assertFalse(store.complete(previous, previousRequest.requestId, artifact(previous)))
+        assertTrue(store.ensure(previous) is EnsureResult.OutsideWindow)
+    }
+
+    @Test
+    fun `committing previous prunes old in flight next before delayed completion`() {
+        val previous = ReadingUnitId("0")
+        val current = ReadingUnitId("1")
+        val next = ReadingUnitId("2")
+        val store = ReaderWindowStore(current)
+        store.setNeighbors(previous = previous, next = next)
+        val previousRequest = store.ensure(previous) as EnsureResult.Started
+        val nextRequest = store.ensure(next) as EnsureResult.Started
+        store.complete(previous, previousRequest.requestId, artifact(previous))
+
+        assertTrue(store.commitAdjacent(previous))
+        assertEquals(current, store.snapshot.next)
+        assertEquals(null, store.snapshot.previous)
+        assertTrue(store.snapshot.currentEntry is WindowEntry.Ready)
+        assertFalse(store.complete(next, nextRequest.requestId, artifact(next)))
+        assertTrue(store.ensure(next) is EnsureResult.OutsideWindow)
+    }
+
+    @Test
+    fun `cancelled request cannot publish or clear a replacement request`() {
+        val current = ReadingUnitId("1")
+        val next = ReadingUnitId("2")
+        val store = ReaderWindowStore(current)
+        store.setNeighbors(previous = null, next = next)
+
+        val cancelled = store.ensure(next) as EnsureResult.Started
+        assertTrue(store.cancel(next, cancelled.requestId))
+        val replacement = store.ensure(next) as EnsureResult.Started
+
+        assertFalse(store.complete(next, cancelled.requestId, artifact(next)))
+        assertTrue(store.complete(next, replacement.requestId, artifact(next)))
+        assertFalse(store.cancel(next, cancelled.requestId))
+    }
+
+
+    @Test
+    fun `far jump never projects the old window slot as the new neighbor`() {
+        // #19：窗口 1214（prev 1213 已就绪）远跳到 1224，新 prev 1223 尚未加载。
+        val old = ReadingUnitId("1214")
+        val oldPrev = ReadingUnitId("1213")
+        val target = ReadingUnitId("1224")
+        val newPrev = ReadingUnitId("1223")
+        val store = ReaderWindowStore(old)
+        store.setNeighbors(previous = oldPrev, next = null)
+        val req = (store.ensure(oldPrev) as EnsureResult.Started).requestId
+        store.complete(oldPrev, req, artifact(oldPrev))
+
+        store.moveTo(target, previous = newPrev, next = ReadingUnitId("1225"))
+
+        assertEquals(WindowEntry.Empty, store.snapshot.previousEntry)
+        assertTrue(store.ensure(newPrev) is EnsureResult.Started)
+    }
 }

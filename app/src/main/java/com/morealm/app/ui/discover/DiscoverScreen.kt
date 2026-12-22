@@ -22,7 +22,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Close
@@ -312,6 +314,13 @@ private fun androidx.compose.foundation.lazy.LazyListScope.exploreItems(
                     onOpenExplore(source.bookSourceUrl, kind.title, url)
                 }
             },
+            onControlValueChange = { kind, value ->
+                exploreViewModel.updateControlValue(source.bookSourceUrl, kind, value)
+            },
+            onControlAction = { kind, value ->
+                exploreViewModel.triggerAction(source.bookSourceUrl, kind, value)
+            },
+            onClearActionError = exploreViewModel::clearActionError,
             onMoveTop = { exploreViewModel.moveToTop(source.bookSourceUrl) },
             onRefreshKinds = { exploreViewModel.refreshKinds(source.bookSourceUrl) },
             onHide = { exploreViewModel.hideFromExplore(source.bookSourceUrl) },
@@ -326,6 +335,9 @@ private fun ExploreSourceRow(
     expandedState: ExploreViewModel.ExpandedSource?,
     onToggle: () -> Unit,
     onKindClick: (ExploreKind) -> Unit,
+    onControlValueChange: (ExploreKind, String) -> Unit,
+    onControlAction: (ExploreKind, String?) -> Unit,
+    onClearActionError: () -> Unit,
     onMoveTop: () -> Unit,
     onRefreshKinds: () -> Unit,
     onHide: () -> Unit,
@@ -431,6 +443,25 @@ private fun ExploreSourceRow(
                         modifier = Modifier.padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
                     )
                 } else {
+                    expandedState.actionError?.let { error ->
+                        Surface(
+                            onClick = onClearActionError,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 12.dp, end = 12.dp, bottom = 8.dp),
+                            color = MaterialTheme.colorScheme.errorContainer,
+                            shape = RoundedCornerShape(8.dp),
+                        ) {
+                            Text(
+                                "操作失败：$error（点击关闭）",
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                fontSize = 11.sp,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
                     FlowRow(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -439,15 +470,31 @@ private fun ExploreSourceRow(
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         expandedState.kinds.forEach { kind ->
-                            ExploreKindChip(
+                            val style = kind.style()
+                            val controlModifier = if (
+                                style.layout_wrapBefore ||
+                                style.layout_flexBasisPercent >= 0.95f ||
+                                style.layout_flexGrow >= 1f
+                            ) {
+                                Modifier.fillMaxWidth()
+                            } else {
+                                Modifier
+                            }
+                            ExploreKindControl(
                                 kind = kind,
-                                onClick = {
+                                value = expandedState.controlValues[kind.title].orEmpty(),
+                                running = expandedState.runningAction == kind.title ||
+                                    expandedState.runningAction == kind.actionScript(),
+                                modifier = controlModifier,
+                                onNavigate = {
                                     if (kind.title.startsWith("ERROR:")) {
                                         errorKind = kind
                                     } else {
                                         onKindClick(kind)
                                     }
                                 },
+                                onValueChange = { value -> onControlValueChange(kind, value) },
+                                onAction = { value -> onControlAction(kind, value) },
                             )
                         }
                     }
@@ -483,14 +530,232 @@ private fun ExploreSourceRow(
     }
 }
 
+@Composable
+private fun ExploreKindControl(
+    kind: ExploreKind,
+    value: String,
+    running: Boolean,
+    modifier: Modifier,
+    onNavigate: () -> Unit,
+    onValueChange: (String) -> Unit,
+    onAction: (String?) -> Unit,
+) {
+    val type = kind.normalizedType()
+    val label = kind.displayName().ifBlank { kind.title.ifBlank { type } }
+    if (type == ExploreKind.Type.URL && kind.actionScript() != null) {
+        ExploreButtonControl(
+            kind = kind,
+            label = label,
+            running = running,
+            modifier = modifier,
+            onNavigate = onNavigate,
+            onAction = { onAction(null) },
+        )
+        return
+    }
+    when (type) {
+        ExploreKind.Type.TEXT -> ExploreTextControl(
+            label = label,
+            value = value,
+            running = running,
+            modifier = modifier,
+            onValueChange = onValueChange,
+            onAction = { onAction(value) },
+        )
+
+        ExploreKind.Type.SELECT -> ExploreSelectControl(
+            kind = kind,
+            label = label,
+            value = value,
+            running = running,
+            modifier = modifier,
+            onValueChange = onValueChange,
+            onAction = onAction,
+        )
+
+        ExploreKind.Type.TOGGLE -> ExploreToggleControl(
+            kind = kind,
+            label = label,
+            value = value,
+            running = running,
+            modifier = modifier,
+            onValueChange = onValueChange,
+            onAction = onAction,
+        )
+
+        ExploreKind.Type.BUTTON -> ExploreButtonControl(
+            kind = kind,
+            label = label,
+            running = running,
+            modifier = modifier,
+            onNavigate = onNavigate,
+            onAction = { onAction(null) },
+        )
+
+        else -> ExploreKindChip(
+            kind = kind,
+            modifier = modifier,
+            onClick = onNavigate,
+        )
+    }
+}
+
+@Composable
+private fun ExploreTextControl(
+    label: String,
+    value: String,
+    running: Boolean,
+    modifier: Modifier,
+    onValueChange: (String) -> Unit,
+    onAction: () -> Unit,
+) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = onValueChange,
+        modifier = modifier.widthIn(min = 160.dp, max = 320.dp),
+        label = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+        singleLine = true,
+        enabled = !running,
+        trailingIcon = if (running) {
+            { CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 1.5.dp) }
+        } else {
+            null
+        },
+        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+        keyboardActions = KeyboardActions(onDone = { onAction() }),
+        shape = RoundedCornerShape(10.dp),
+        textStyle = MaterialTheme.typography.bodySmall,
+    )
+}
+
+@Composable
+private fun ExploreSelectControl(
+    kind: ExploreKind,
+    label: String,
+    value: String,
+    running: Boolean,
+    modifier: Modifier,
+    onValueChange: (String) -> Unit,
+    onAction: (String?) -> Unit,
+) {
+    val options = kind.chars.orEmpty().filterNotNull().filter { it.isNotBlank() }
+    var expanded by rememberSaveable(kind.title) { mutableStateOf(false) }
+    Box(modifier = modifier) {
+        FilterChip(
+            selected = false,
+            enabled = options.isNotEmpty() && !running,
+            onClick = { expanded = true },
+            label = {
+                Text(
+                    if (value.isBlank()) label else "$label: $value",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            },
+            trailingIcon = if (running) {
+                { CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 1.5.dp) }
+            } else {
+                null
+            },
+            shape = RoundedCornerShape(14.dp),
+        )
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false },
+        ) {
+            options.forEach { option ->
+                DropdownMenuItem(
+                    text = { Text(option) },
+                    onClick = {
+                        expanded = false
+                        onValueChange(option)
+                        onAction(option)
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ExploreToggleControl(
+    kind: ExploreKind,
+    label: String,
+    value: String,
+    running: Boolean,
+    modifier: Modifier,
+    onValueChange: (String) -> Unit,
+    onAction: (String?) -> Unit,
+) {
+    val options = kind.chars.orEmpty().filterNotNull().filter { it.isNotBlank() }
+    val currentIndex = options.indexOf(value).takeIf { it >= 0 } ?: -1
+    FilterChip(
+        selected = currentIndex > 0,
+        enabled = options.isNotEmpty() && !running,
+        onClick = {
+            val next = options.getOrNull(currentIndex + 1) ?: options.firstOrNull()
+            if (next != null) {
+                onValueChange(next)
+                onAction(next)
+            }
+        },
+        label = {
+            Text(
+                if (value.isBlank()) label else "$label: $value",
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        },
+        trailingIcon = if (running) {
+            { CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 1.5.dp) }
+        } else {
+            null
+        },
+        modifier = modifier,
+        shape = RoundedCornerShape(14.dp),
+    )
+}
+
+@Composable
+private fun ExploreButtonControl(
+    kind: ExploreKind,
+    label: String,
+    running: Boolean,
+    modifier: Modifier,
+    onNavigate: () -> Unit,
+    onAction: () -> Unit,
+) {
+    val hasAction = kind.actionScript() != null
+    FilterChip(
+        selected = false,
+        enabled = !running && (hasAction || !kind.url.isNullOrBlank()),
+        onClick = if (hasAction) onAction else onNavigate,
+        label = {
+            Text(
+                label,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        },
+        trailingIcon = if (running) {
+            { CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 1.5.dp) }
+        } else {
+            null
+        },
+        modifier = modifier,
+        shape = RoundedCornerShape(14.dp),
+    )
+}
+
 /**
- * 单个分类 chip。url 为空的项是"分节标题"（参照实现语义），降级为无背景文字。
- * ERROR: 项用 error 配色提示可点击查看详情。
+ * Single category chip. A URL-less item is a section label. ERROR items use an
+ * error color and remain clickable so the parser stack can be inspected.
  */
 @Composable
 private fun ExploreKindChip(
     kind: ExploreKind,
     onClick: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val clickable = !kind.url.isNullOrBlank()
     val isError = kind.title.startsWith("ERROR:")
@@ -500,7 +765,7 @@ private fun ExploreKindChip(
             fontSize = 11.sp,
             fontWeight = FontWeight.SemiBold,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(horizontal = 2.dp, vertical = 6.dp),
+            modifier = modifier.padding(horizontal = 2.dp, vertical = 6.dp),
         )
 
         else -> Surface(
@@ -511,6 +776,7 @@ private fun ExploreKindChip(
             } else {
                 MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
             },
+            modifier = modifier,
         ) {
             Text(
                 if (isError) "解析出错，点击查看" else kind.title,

@@ -38,6 +38,9 @@ data class BookProgress(
     /** @see BookProgress KDoc — 字段保留仅为 JSON 兼容，本地不再使用。 */
     val scrollProgress: Int = 0,
     val updatedAt: Long = System.currentTimeMillis(),
+    /** 本地文件完整字节的 SHA-256；旧记录为空时继续按原 bookId 匹配。 */
+    val contentSha256: String? = null,
+    val contentSize: Long? = null,
 ) {
     companion object {
         fun from(book: Book, progress: ReadProgress): BookProgress = BookProgress(
@@ -49,7 +52,7 @@ data class BookProgress(
             totalProgress = progress.totalProgress,
             // 本地实体已不存 scrollProgress；写云端时占位 0，老客户端读到也不会崩。
             scrollProgress = 0,
-            updatedAt = System.currentTimeMillis(),
+            updatedAt = progress.updatedAt,
         )
     }
 }

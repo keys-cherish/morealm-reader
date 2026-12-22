@@ -4,6 +4,44 @@ import com.morealm.app.domain.entity.Book
 import com.morealm.app.domain.entity.BookChapter
 import com.morealm.app.domain.entity.ReadProgress
 
+/** 渲染宿主的一次恢复请求；目标章和章内坐标必须属于同一次请求。 */
+internal data class ReaderHostRestoreTarget(
+    val token: Long,
+    val chapterIndex: Int,
+    val chapterPosition: Int,
+    val chapterProgress: Int,
+    val anchorSnippet: String,
+)
+
+internal fun captureReaderHostRestoreTarget(
+    rendered: RenderedReaderChapter,
+    consumedToken: Long,
+    visible: VisibleReaderPage,
+    chapterProgress: Int,
+): ReaderHostRestoreTarget? {
+    // 尚未执行的目录/书签请求优先，不能用跳转前的可见页覆盖它。
+    if (rendered.restoreToken == 0L || rendered.restoreToken != consumedToken) return null
+    return ReaderHostRestoreTarget(
+        token = rendered.restoreToken,
+        chapterIndex = visible.chapterIndex,
+        chapterPosition = visible.chapterPosition,
+        chapterProgress = chapterProgress,
+        anchorSnippet = visible.anchorSnippet,
+    )
+}
+
+internal fun resolveReaderHostRestoreTarget(
+    rendered: RenderedReaderChapter,
+    resumed: ReaderHostRestoreTarget?,
+): ReaderHostRestoreTarget = resumed?.takeIf { it.token == rendered.restoreToken }
+    ?: ReaderHostRestoreTarget(
+        token = rendered.restoreToken,
+        chapterIndex = rendered.index,
+        chapterPosition = rendered.initialChapterPosition,
+        chapterProgress = rendered.initialProgress,
+        anchorSnippet = rendered.initialAnchorSnippet,
+    )
+
 /**
  * 打开阅读器时使用的一份完整游标。
  *

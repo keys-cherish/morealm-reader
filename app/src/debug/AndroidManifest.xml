@@ -1,0 +1,8 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <!-- 只接收本机 adb shell 的显式命令；正式变体没有这个入口。 -->
+        <activity android:name="com.morealm.app.debug.ReaderLabActivity"
+            android:exported="true" android:permission="android.permission.DUMP"
+            android:theme="@style/Theme.MoRealm" android:screenOrientation="portrait" />
+    </application>
+</manifest>

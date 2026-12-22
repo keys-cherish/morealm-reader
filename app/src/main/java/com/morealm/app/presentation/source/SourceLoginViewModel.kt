@@ -10,6 +10,7 @@ import com.morealm.app.domain.source.SourceLoginScriptApi
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -23,6 +24,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.builtins.MapSerializer
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
+import kotlin.coroutines.CoroutineContext
 import javax.inject.Inject
 
 /**
@@ -103,10 +105,14 @@ class SourceLoginViewModel @Inject constructor(
      * 注意每次调用返回新实例：脚本可能在协程间持久化引用，但 source / SharedFlow
      * 都是不可变的，新实例不会带来状态分裂。
      */
-    private fun makeScriptApi(source: BookSource): SourceLoginScriptApi =
+    private fun makeScriptApi(
+        source: BookSource,
+        coroutineContext: CoroutineContext = kotlin.coroutines.EmptyCoroutineContext,
+    ): SourceLoginScriptApi =
         SourceLoginScriptApi(
             ctx = context,
             source = source,
+            scriptCoroutineContext = coroutineContext,
             onUpUiData = { _uiPatch.tryEmit(it) },
             onReUiView = { _uiRebuild.tryEmit(it) },
         )
@@ -125,21 +131,26 @@ class SourceLoginViewModel @Inject constructor(
             val map = HashMap<String, Boolean>(loginSources.size)
             for (source in loginSources) {
                 coroutineContext.ensureActive()
-                map[source.bookSourceUrl] = computeLoginStatus(source)
+                map[source.bookSourceUrl] = computeLoginStatus(source, coroutineContext)
             }
             coroutineContext.ensureActive()
             _loginStatusMap.value = map
         }
     }
 
-    private fun computeLoginStatus(source: BookSource): Boolean {
+    private fun computeLoginStatus(
+        source: BookSource,
+        coroutineContext: CoroutineContext = kotlin.coroutines.EmptyCoroutineContext,
+    ): Boolean {
         val loginCheckJs = source.loginCheckJs
         if (loginCheckJs.isNullOrBlank()) {
             return source.getLoginInfo() != null
         }
         return try {
-            val result = source.evalJS(loginCheckJs)
+            val result = source.evalJS(loginCheckJs, coroutineContext = coroutineContext)
             result == true || result == "true"
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             AppLog.warn("SourceLogin", "登录检查失败 ${source.bookSourceName}: ${e.message?.take(40)}")
             false
@@ -168,12 +179,14 @@ class SourceLoginViewModel @Inject constructor(
                         _uiState.value = LoginUiState.Error("书源未配置登录入口")
                         return@launch
                     }
-                    val headerMap = source.getHeaderMap(true)
+                    val headerMap = source.getHeaderMap(true, coroutineContext)
                     _uiState.value = LoginUiState.ShowWebView(source, url, headerMap)
                     return@launch
                 }
-                val rows = parseLoginUi(source, source.loginUi)
+                val rows = parseLoginUi(source, source.loginUi, coroutineContext)
                 _uiState.value = LoginUiState.ShowDialog(source, rows)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 AppLog.error("SourceLogin", "解析登录UI失败", e)
                 _uiState.value = LoginUiState.Error(ErrorMessages.forUser("登录配置解析", e))
@@ -192,14 +205,19 @@ class SourceLoginViewModel @Inject constructor(
                 )
                 source.putLoginInfo(infoJson)
 
-                val api = makeScriptApi(source)
-                source.login(fieldValues, preludeJs = SourceLoginScriptApi.LEGACY_JAVA_COMPAT_PRELUDE) { bindings ->
-                    bindings["loginExt"] = api
-                }
+                val api = makeScriptApi(source, coroutineContext)
+                source.login(
+                    loginData = fieldValues,
+                    extraBindings = { bindings -> bindings["loginExt"] = api },
+                    coroutineContext = coroutineContext,
+                    loginApi = api,
+                )
 
                 withContext(Dispatchers.Main) {
                     _uiState.value = LoginUiState.Success("已登录到《${source.bookSourceName}》")
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 AppLog.error("SourceLogin", "登录失败", e)
                 withContext(Dispatchers.Main) {
@@ -228,15 +246,22 @@ class SourceLoginViewModel @Inject constructor(
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val loginJs = source.getLoginJs() ?: ""
-                val api = makeScriptApi(source)
-                source.evalJS("${SourceLoginScriptApi.LEGACY_JAVA_COMPAT_PRELUDE}$loginJs\n$actionJs") { bindings ->
-                    bindings["result"] = fieldValues.toMutableMap()
-                    bindings["book"] = null
-                    bindings["chapter"] = null
-                    bindings["isLongClick"] = false
-                    bindings["loginExt"] = api
-                }
+                val api = makeScriptApi(source, coroutineContext)
+                source.evalJS(
+                    jsStr = "$loginJs\n$actionJs",
+                    extraBindings = { bindings ->
+                        bindings["result"] = fieldValues.toMutableMap()
+                        bindings["book"] = null
+                        bindings["chapter"] = null
+                        bindings["isLongClick"] = false
+                        bindings["loginExt"] = api
+                    },
+                    coroutineContext = coroutineContext,
+                    loginApi = api,
+                )
                 _toast.tryEmit("已执行")
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 AppLog.warn("SourceLogin", "Action JS 失败 ${source.bookSourceName}: ${e.message}")
                 _toast.tryEmit("执行失败：${e.message?.take(60)}")
@@ -263,7 +288,11 @@ class SourceLoginViewModel @Inject constructor(
      *     与参照实现 SourceLoginDialog.handleReUiView / onFragmentCreated 对齐。
      *   - 普通 JSON 数组 → 直接解析为 [RowUi] 列表。
      */
-    private fun parseLoginUi(source: BookSource, loginUi: String?): List<RowUi> {
+    private fun parseLoginUi(
+        source: BookSource,
+        loginUi: String?,
+        coroutineContext: CoroutineContext = kotlin.coroutines.EmptyCoroutineContext,
+    ): List<RowUi> {
         if (loginUi.isNullOrBlank()) return defaultUsernamePasswordForm()
         val (isJs, payload) = when {
             loginUi.startsWith("@js:") -> true to loginUi.substring(4)
@@ -275,14 +304,21 @@ class SourceLoginViewModel @Inject constructor(
         }
         val jsonStr = if (isJs) {
             try {
-                val api = makeScriptApi(source)
-                source.evalJS("${SourceLoginScriptApi.LEGACY_JAVA_COMPAT_PRELUDE}${source.getLoginJs() ?: ""}\n$payload") { bindings ->
-                    bindings["result"] = mutableMapOf<String, String>()
-                    bindings["book"] = null
-                    bindings["chapter"] = null
-                    bindings["isLongClick"] = false
-                    bindings["loginExt"] = api
-                }?.toString() ?: ""
+                val api = makeScriptApi(source, coroutineContext)
+                source.evalJS(
+                    jsStr = "${source.getLoginJs() ?: ""}\n$payload",
+                    extraBindings = { bindings ->
+                        bindings["result"] = mutableMapOf<String, String>()
+                        bindings["book"] = null
+                        bindings["chapter"] = null
+                        bindings["isLongClick"] = false
+                        bindings["loginExt"] = api
+                    },
+                    coroutineContext = coroutineContext,
+                    loginApi = api,
+                )?.toString() ?: ""
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 AppLog.warn("SourceLogin", "loginUi JS 求值失败 ${source.bookSourceName}: ${e.message}")
                 return defaultUsernamePasswordForm()

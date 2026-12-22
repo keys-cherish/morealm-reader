@@ -85,29 +85,22 @@ fun SlidePageTransition(
     suspend fun animateAndCommit(targetEdge: Float, viewportW: Float, source: NavigationSource) {
         if (viewportW <= 0f) return
         val startOffset = state.pageOffset
-        if (startOffset == targetEdge) return
-        val distance = kotlin.math.abs(targetEdge - startOffset)
-        val durationMs = (distance / viewportW * 280f).toInt().coerceIn(120, 320)
         try {
-            animate(
-                initialValue = startOffset,
-                targetValue = targetEdge,
-                animationSpec = tween(durationMillis = durationMs),
-            ) { value, _ -> state.pageOffset = value }
-        } finally {
-            // 无论正常完成还是被 cancel（新 tap 打断），都立即把 pageOffset 推到 targetEdge
-            // 并 commit 翻页。等价参照实现 abortAnim()+fillPage：前一次 tap 的翻页不丢失。
-            // finally 内只有 sync 操作（state 写 + moveToNext sync 调用），不需 NonCancellable。
-            state.pageOffset = targetEdge
-            when {
-                targetEdge > 0 && commitPageTurn(true, source) -> {
-                    state.pageOffset = 0f
-                }
-                targetEdge < 0 && commitPageTurn(false, source) -> {
-                    state.pageOffset = 0f
-                }
-                else -> state.pageOffset = 0f
+            // 拖到整屏边缘时动画距离为零，仍需提交一次，避免下一次手势从旧页开始。
+            if (startOffset != targetEdge) {
+                val distance = kotlin.math.abs(targetEdge - startOffset)
+                val durationMs = (distance / viewportW * 280f).toInt().coerceIn(120, 320)
+                animate(
+                    initialValue = startOffset,
+                    targetValue = targetEdge,
+                    animationSpec = tween(durationMillis = durationMs),
+                ) { value, _ -> state.pageOffset = value }
             }
+        } finally {
+            // 新手势打断动画也要结算前一次翻页，回弹到零则只重置偏移。
+            state.pageOffset = targetEdge
+            if (targetEdge != 0f) commitPageTurn(targetEdge > 0f, source)
+            state.pageOffset = 0f
         }
     }
 

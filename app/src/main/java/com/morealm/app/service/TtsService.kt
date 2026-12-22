@@ -155,6 +155,11 @@ class TtsService : MediaSessionService(), AudioManager.OnAudioFocusChangeListene
     override fun onCreate() {
         super.onCreate()
         isRunning.set(true)
+        // Re-arm the process-local command mailbox before the collector starts.
+        // Commands sent during startForegroundService() are retained in order;
+        // commands sent after a prior StopService remain blocked until this
+        // fresh service instance explicitly opens the gate.
+        TtsEventBus.beginServiceConsumer()
         createNotificationChannel()
         // 占位通知：startForeground 必须在 onCreate 5s 内调一次，但此时 MediaSession
         // 还没建好，TtsNotificationProvider.createNotification 也还没机会跑。如果
@@ -265,7 +270,11 @@ class TtsService : MediaSessionService(), AudioManager.OnAudioFocusChangeListene
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
-                stopSelfAndRelease()
+                // Route through the mailbox so the host stops playback and the
+                // command generation is closed before teardown. Directly
+                // calling stopSelfAndRelease here could leave a queued
+                // LoadAndPlay to be consumed by a later service instance.
+                TtsEventBus.sendCommand(TtsEventBus.Command.StopService)
                 return START_NOT_STICKY
             }
             // 通知栏按钮一律走 sendCommand（不走 sendEvent）。
@@ -292,9 +301,10 @@ class TtsService : MediaSessionService(), AudioManager.OnAudioFocusChangeListene
                 return START_NOT_STICKY
             }
             ACTION_ADD_TIMER -> {
-                // sleep timer 累加在 ReaderViewModel / ListenViewModel 各自的
-                // controller 里，host 没有「+10 增量」概念；保留 Event 路由。
-                TtsEventBus.sendEvent(TtsEventBus.Event.AddTimer)
+                // Keep the notification action inside the long-lived service.
+                // A reader/listen ViewModel may already be gone when the user
+                // presses +10; routing through Event would have no consumer.
+                TtsEventBus.sendCommand(TtsEventBus.Command.AddSleepMinutes())
                 return START_NOT_STICKY
             }
         }
@@ -339,8 +349,19 @@ class TtsService : MediaSessionService(), AudioManager.OnAudioFocusChangeListene
                     }
                     is TtsEventBus.Command.StopService -> {
                         engineHost.handleCommand(cmd)
+                        // Give an explicit stop → play request a short
+                        // handoff window. If a newer playback generation is
+                        // queued, keep this service/collector alive and let it
+                        // consume that request; otherwise tear down normally.
+                        if (TtsEventBus.awaitPlaybackAfterStop()) {
+                            return@collect
+                        }
                         stopSelfAndRelease()
-                        return@collect
+                        // Do not let this old service collector consume a
+                        // playback request that arrives during stop → start.
+                        // The mailbox keeps the request for the next service
+                        // generation after beginServiceConsumer().
+                        throw CancellationException("TTS service stopping")
                     }
                     else -> { /* fall through to host */ }
                 }

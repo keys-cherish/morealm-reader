@@ -5,10 +5,15 @@ import com.morealm.app.domain.reader.runtime.ArtifactLoader
 import com.morealm.app.domain.reader.runtime.EnsureResult
 import com.morealm.app.domain.reader.runtime.ReaderRuntimeAdapter
 import com.morealm.app.domain.reader.runtime.ReaderWindowStore
+import com.morealm.app.domain.reader.runtime.WindowEntry
 import com.morealm.app.ui.reader.renderer.scroll.ScrollCanvasReaderState
 import com.morealm.epub.render.ScrollChapterLayout
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 
 /**
@@ -43,9 +48,7 @@ internal class WindowLoadCoordinator(
         loader = newLoader
         if (old != null && old !== newLoader && activeLoads.isNotEmpty()) {
             AppLog.info("PageLevelCore", "loader superseded with ${activeLoads.size} in-flight -> cancel & reload")
-            activeLoads.values.forEach { it.cancel() }
-            activeLoads.clear()
-            store.invalidateAll()
+            invalidateAll()
         }
     }
 
@@ -65,6 +68,19 @@ internal class WindowLoadCoordinator(
                     ?.let(ReaderRuntimeAdapter::unitIdForChapter),
             )
         }
+        // 相邻提交也可能已由 ReaderSession 移动窗口，此时不走上面的 moveTo。
+        cancelStaleLoads()
+    }
+
+    private fun cancelStaleLoads() {
+        if (activeLoads.isEmpty()) return
+        val window = store.snapshot
+        val previous = (window.previousEntry as? WindowEntry.Loading)?.requestId
+        val current = (window.currentEntry as? WindowEntry.Loading)?.requestId
+        val next = (window.nextEntry as? WindowEntry.Loading)?.requestId
+        // 先快照再取消；主线程立即执行的 finally 可能同步删除记账条目。
+        val stale = activeLoads.keys.filter { it != previous && it != current && it != next }
+        for (id in stale) activeLoads.remove(id)?.cancel()
     }
 
     fun requestLoad(chapterIndex: Int) {
@@ -80,6 +96,10 @@ internal class WindowLoadCoordinator(
             is EnsureResult.Loading ->
                 if (activeLoads[result.requestId] == null) launchLoad(chapterIndex, result.requestId, loader)
             is EnsureResult.Ready -> result.artifact.sourceLayout?.let { deliver(chapterIndex, it) }
+            EnsureResult.OutsideWindow -> {
+                // The window changed after the caller selected this chapter.
+                // The request is stale; no job or projection may be created for it.
+            }
         }
     }
 
@@ -92,40 +112,64 @@ internal class WindowLoadCoordinator(
             previous = prevIdx?.let(ReaderRuntimeAdapter::unitIdForChapter),
             next = nextIdx?.let(ReaderRuntimeAdapter::unitIdForChapter),
         )
+        cancelStaleLoads()
         if (prevIdx != null) requestLoad(prevIdx)
         if (nextIdx != null) requestLoad(nextIdx)
     }
 
     /** engine / contentVersion 换代：取消在飞加载 + 清空 store 条目（投影由调用方清）。 */
     fun invalidateAll() {
-        activeLoads.values.forEach { it.cancel() }
+        val jobs = activeLoads.values.toList()
         activeLoads.clear()
         store.invalidateAll()
+        jobs.forEach { it.cancel() }
     }
 
     private fun launchLoad(chapterIndex: Int, requestId: Long, loader: ArtifactLoader) {
         val unit = ReaderRuntimeAdapter.unitIdForChapter(chapterIndex)
         val version = contentVersion
-        activeLoads[requestId] = scope.launch {
-            val layout = loader.load(chapterIndex)
-            activeLoads.remove(requestId)
-            if (loader !== this@WindowLoadCoordinator.loader) {
-                // engine 已换代：本结果按旧参数排版，作废并用新 loader 重派
-                // （requestLoad 对 Failed 条目会重启新请求；窗口已移走则直接 no-op）。
-                store.fail(unit, requestId, "engine superseded")
-                requestLoad(chapterIndex)
-                return@launch
-            }
-            if (layout == null) {
-                store.fail(unit, requestId, "chapter $chapterIndex load failed")
-                if (chapterIndex == state.currentChapterIndex) {
-                    AppLog.warn("PageLevelCore", "cur NULL idx=$chapterIndex")
+        // 先登记再启动，避免立即完成的协程在 finally 后又被写回 activeLoads。
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                val layout = loader.load(chapterIndex)
+                // ArtifactLoader propagates cancellation, but a cancellation
+                // can race with its final return.  Re-check before this job is
+                // allowed to claim/publish the request's result.
+                currentCoroutineContext().ensureActive()
+                if (loader !== this@WindowLoadCoordinator.loader) {
+                    // engine 已换代：本结果按旧参数排版，作废并用新 loader 重派
+                    // （requestLoad 对 Failed 条目会重启新请求；窗口已移走则直接 no-op）。
+                    store.fail(unit, requestId, "engine superseded")
+                    requestLoad(chapterIndex)
+                    return@launch
                 }
-            } else {
-                val artifact = ReaderRuntimeAdapter.artifactFrom(bookId, layout, version)
-                if (store.complete(unit, requestId, artifact)) deliver(chapterIndex, layout)
+                if (layout == null) {
+                    currentCoroutineContext().ensureActive()
+                    store.fail(unit, requestId, "chapter $chapterIndex load failed")
+                    if (chapterIndex == state.currentChapterIndex) {
+                        AppLog.warn("PageLevelCore", "cur NULL idx=$chapterIndex")
+                    }
+                } else {
+                    val artifact = ReaderRuntimeAdapter.artifactFrom(bookId, layout, version)
+                    currentCoroutineContext().ensureActive()
+                    if (store.complete(unit, requestId, artifact)) {
+                        // deliver 会再次对齐窗口。已完成请求不再是需要取消的预读。
+                        activeLoads.remove(requestId)
+                        deliver(chapterIndex, layout)
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                // Clear only this request.  If navigation has evicted the unit,
+                // or another load already owns it, cancel() deliberately returns
+                // false and preserves the newer window state.
+                store.cancel(unit, requestId)
+                throw cancelled
+            } finally {
+                activeLoads.remove(requestId)
             }
         }
+        activeLoads[requestId] = job
+        job.start()
     }
 
     private fun deliver(chapterIndex: Int, layout: ScrollChapterLayout) {

@@ -115,4 +115,34 @@ class BookSourceImporterTest {
         assertTrue("应识别 code=403: $err", err!!.contains("code=403"))
         assertTrue("应包含 msg 字段值: $err", err.contains("unauthorized"))
     }
+    @Test
+    fun `content and review rules survive importer and database converter round trips`() {
+        val input = """{
+            "bookSourceUrl":"https://source.test",
+            "ruleContent":{"content":".body@text", "subContent":".extra@text", "callBackJs":"onFinish()"},
+            "ruleReview":{"reviewUrl":"https://source.test/review", "contentRule":".review@text"}
+        }"""
+        val source = BookSourceImporter.importFromJson(input).single()
+        val converters = com.morealm.app.domain.entity.BookSource.Converters()
+        val stored = converters.contentRuleToString(source.ruleContent)
+        val restored = converters.stringToContentRule(stored)
+        assertEquals(".extra@text", restored?.subContent)
+        assertEquals("onFinish()", restored?.callBackJs)
+        val reviewStored = converters.reviewRuleToString(source.ruleReview)
+        val reviewRestored = converters.stringToReviewRule(reviewStored)
+        assertEquals("https://source.test/review", reviewRestored?.reviewUrl)
+        assertEquals(".review@text", reviewRestored?.contentRule)
+    }
+
+    @Test
+    fun `duplicate urls keep the last entry only`() {
+        val json = """
+            [{"bookSourceUrl":"https://a","bookSourceName":"旧"},
+             {"bookSourceUrl":"https://b","bookSourceName":"B"},
+             {"bookSourceUrl":"https://a","bookSourceName":"新"}]
+        """.trimIndent()
+        val sources = BookSourceImporter.importFromJson(json)
+        assertEquals(listOf("https://b", "https://a"), sources.map { it.bookSourceUrl })
+        assertEquals("新", sources.last().bookSourceName)
+    }
 }

@@ -44,6 +44,7 @@ import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
 import coil.compose.AsyncImage
 import com.morealm.app.domain.entity.BookFormat
+import com.morealm.app.domain.image.sourceImageModel
 import com.morealm.app.ui.source.SourceLoginOverlay
 import com.morealm.app.ui.theme.LocalMoRealmColors
 
@@ -287,7 +288,14 @@ fun BookDetailScreen(
                         val coverToShow = current.customCoverUrl ?: current.coverUrl
                         if (!coverToShow.isNullOrBlank()) {
                             AsyncImage(
-                                model = coverToShow,
+                                model = sourceImageModel(
+                                    url = coverToShow,
+                                    sourceIdentity = currentSource?.bookSourceUrl
+                                        ?: current.sourceUrl ?: current.sourceId ?: current.origin,
+                                    source = currentSource,
+                                    book = current,
+                                    isCover = true,
+                                ),
                                 contentDescription = current.title,
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier.fillMaxSize(),

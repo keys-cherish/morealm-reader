@@ -16,4 +16,6 @@ data class ContentRule(
     var imageStyle: String? = null,
     var imageDecode: String? = null,
     var payAction: String? = null,
+    var subContent: String? = null,
+    var callBackJs: String? = null,
 )

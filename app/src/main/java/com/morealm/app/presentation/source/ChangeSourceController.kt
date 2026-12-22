@@ -258,7 +258,12 @@ class ChangeSourceController(
                             }
                     }
                     val effectiveTocUrl = sb.tocUrl.ifBlank { sb.bookUrl }
-                    WebBook.getChapterListAwait(newSource, sb.bookUrl, effectiveTocUrl)
+                    WebBook.getChapterListAwait(
+                        newSource,
+                        sb.bookUrl,
+                        effectiveTocUrl,
+                        book = sb,
+                    )
                 }.also { tocCache[cacheKey] = it }
             } catch (e: Exception) {
                 AppLog.warn(
@@ -299,6 +304,9 @@ class ChangeSourceController(
                     index = i,
                     title = ch.title,
                     url = ch.url,
+                    nextUrl = newToc.getOrNull(i + 1)?.url,
+                    isVolume = ch.isVolume,
+                    variable = ch.variable,
                 )
             }
             runCatching { bookRepo.saveChapters(book.id, newChapters) }
@@ -318,6 +326,7 @@ class ChangeSourceController(
                 description = sb.intro?.ifBlank { null } ?: book.description,
                 kind = sb.kind ?: book.kind,
                 wordCount = sb.wordCount ?: book.wordCount,
+                variable = sb.variable ?: book.variable,
                 totalChapters = newToc.size,
                 lastReadChapter = newIndex,
                 // 章节序号变了，章内字偏移失效 → 归零。让 reader 落到新章节首屏。

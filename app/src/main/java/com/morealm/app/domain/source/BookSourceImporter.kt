@@ -5,6 +5,7 @@ import com.morealm.app.domain.entity.BookSource
 import com.morealm.app.domain.entity.rule.BookInfoRule
 import com.morealm.app.domain.entity.rule.ContentRule
 import com.morealm.app.domain.entity.rule.ExploreRule
+import com.morealm.app.domain.entity.rule.ReviewRule
 import com.morealm.app.domain.entity.rule.SearchRule
 import com.morealm.app.domain.entity.rule.TocRule
 import kotlinx.serialization.Serializable
@@ -134,7 +135,9 @@ object BookSourceImporter {
             return emptyList()
         }
 
-        return decodeElement(element)
+        // 同一文件里重复的 bookSourceUrl 以最后一条为准（与入库 REPLACE 语义一致），
+        // 避免下游以 url 作 key 的列表出现重复项（#13 导入闪退）
+        return decodeElement(element).asReversed().distinctBy { it.bookSourceUrl }.asReversed()
     }
 
     /**
@@ -281,6 +284,7 @@ data class ImportBookSource(
     val ruleBookInfo: ImportBookInfoRule? = null,
     val ruleToc: ImportTocRule? = null,
     val ruleContent: ImportContentRule? = null,
+    val ruleReview: ReviewRule? = null,
     val enabled: Boolean = true,
     val enabledExplore: Boolean = true,
     val customOrder: Int = 0,
@@ -317,6 +321,7 @@ data class ImportBookSource(
         ruleBookInfo = ruleBookInfo?.toBookInfoRule(),
         ruleToc = ruleToc?.toTocRule(),
         ruleContent = ruleContent?.toContentRule(),
+        ruleReview = ruleReview,
     )
 }
 
@@ -398,6 +403,13 @@ data class ImportContentRule(
     val imageStyle: String? = null,
     val imageDecode: String? = null,
     val payAction: String? = null,
+    val subContent: String? = null,
+    val callBackJs: String? = null,
 ) {
-    fun toContentRule() = ContentRule(content, title, nextContentUrl, webJs, sourceRegex, replaceRegex, imageStyle, imageDecode, payAction)
+    fun toContentRule() = ContentRule(
+        content = content, title = title, nextContentUrl = nextContentUrl,
+        webJs = webJs, sourceRegex = sourceRegex, replaceRegex = replaceRegex,
+        imageStyle = imageStyle, imageDecode = imageDecode, payAction = payAction,
+        subContent = subContent, callBackJs = callBackJs,
+    )
 }

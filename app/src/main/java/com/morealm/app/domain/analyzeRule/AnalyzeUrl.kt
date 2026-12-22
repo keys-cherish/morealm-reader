@@ -1,8 +1,11 @@
 package com.morealm.app.domain.analyzeRule
 
 import com.morealm.app.core.log.AppLog
+import com.morealm.app.domain.entity.Book
+import com.morealm.app.domain.entity.BookChapter
 import com.morealm.app.domain.entity.BookSource
 import com.morealm.app.domain.entity.HttpTts
+import com.morealm.app.domain.entity.SearchBook
 import com.morealm.app.domain.entity.parseHeaderMap
 import com.morealm.app.domain.http.CacheManager
 import com.morealm.app.domain.http.ConcurrentRateLimiter
@@ -51,6 +54,9 @@ class AnalyzeUrl(
     private var baseUrl: String = "",
     private val source: BookSource? = null,
     private val ruleData: RuleDataInterface? = null,
+    /** Book/chapter context used by URL and login-check scripts. */
+    private val chapter: BookChapter? = null,
+    private val nextChapterUrl: String? = null,
     private var coroutineContext: CoroutineContext = EmptyCoroutineContext,
     headerMapF: Map<String, String>? = null,
     /**
@@ -103,19 +109,28 @@ class AnalyzeUrl(
     private var useWebView: Boolean = false
     private var webJs: String? = null
     private val domain: String
-    private val enabledCookieJar = source?.enabledCookieJar == true
+    // A missing field has historically meant the default-enabled cookie jar. Only an
+    // explicit false opts a source out; this keeps imported legacy JSON sources logged in.
+    private val enabledCookieJar = source?.enabledCookieJar != false
     private val concurrentRateLimiter = ConcurrentRateLimiter(
         source?.bookSourceUrl,
         source?.concurrentRate,
     )
 
     init {
+        chapter?.bindRuleBookUrl(
+            when (val data = ruleData) {
+                is Book -> data.bookUrl
+                is SearchBook -> data.bookUrl
+                else -> null
+            }
+        )
         val urlMatcher = paramPattern.matcher(baseUrl)
         if (urlMatcher.find()) baseUrl = baseUrl.substring(0, urlMatcher.start())
         // 解析 source header（支持 @js: 和 <js> 动态header）
         // 优先级：调用方显式传入的 headerMapF > BookSource.header > HttpTts.header
         val resolvedHeaders = headerMapF
-            ?: source?.getHeaderMap()
+            ?: source?.getHeaderMap(coroutineContext = coroutineContext)
             ?: httpTts?.parseHeaderMap()
         resolvedHeaders?.let {
             headerMap.putAll(it)
@@ -185,7 +200,13 @@ class AnalyzeUrl(
      *    没配 jsLib 时仍走 [RhinoScriptEngine.getRuntimeScope]，行为不变。
      */
     fun evalJS(jsStr: String, result: Any? = null): Any? {
-        return JsExtensions.withRuntimeContext(source, coroutineContext, ruleData) {
+        return JsExtensions.withRuntimeContext(
+            source,
+            coroutineContext,
+            ruleData,
+            chapter = chapter,
+            nextChapterUrl = nextChapterUrl,
+        ) {
             val bindings = ScriptBindings()
             org.mozilla.javascript.Context.enter()
             try {
@@ -204,6 +225,10 @@ class AnalyzeUrl(
                 bindings["searchPage"] = page
                 bindings["searchKey"] = key
                 bindings["source"] = source
+                bindings["book"] = ruleData
+                bindings["chapter"] = chapter
+                bindings["title"] = chapter?.title
+                bindings["nextChapterUrl"] = nextChapterUrl
                 bindings["result"] = result
                 bindings["cookie"] = CookieStore
                 bindings["cache"] = CacheManager
@@ -275,19 +300,38 @@ class AnalyzeUrl(
             }
         } else {
             runBlocking(coroutineContext) {
-                AnalyzeUrl(url, source = source, coroutineContext = coroutineContext).getStrResponseAwait().body
+                AnalyzeUrl(
+                    url,
+                    source = source,
+                    ruleData = ruleData,
+                    chapter = chapter,
+                    nextChapterUrl = nextChapterUrl,
+                    coroutineContext = coroutineContext,
+                ).getStrResponseAwait().body
             }
         }
         return StrResponse(url, body)
     }
 
     fun put(key: String, value: String): String {
-        ruleData?.putVariable(key, value)
+        chapter?.putVariable(key, value)
+            ?: ruleData?.putVariable(key, value)
+            ?: source?.put(key, value)
         return value
     }
 
     fun get(key: String): String {
-        return ruleData?.getVariable(key)?.takeIf { it.isNotEmpty() } ?: ""
+        when (key) {
+            "bookName" -> when (val data = ruleData) {
+                is Book -> return data.title
+                is SearchBook -> return data.name
+            }
+            "title" -> chapter?.let { return it.title }
+        }
+        return chapter?.getVariable(key)?.takeIf { it.isNotEmpty() }
+            ?: ruleData?.getVariable(key)?.takeIf { it.isNotEmpty() }
+            ?: source?.get(key)?.takeIf { it.isNotEmpty() }
+            ?: ""
     }
 
     @Suppress("HardwareIds")
@@ -315,6 +359,8 @@ class AnalyzeUrl(
                     baseUrl = baseUrl,
                     source = source,
                     ruleData = ruleData,
+                    chapter = chapter,
+                    nextChapterUrl = nextChapterUrl,
                     coroutineContext = coroutineContext,
                 ).getStrResponseAwait().body
             }
@@ -333,15 +379,16 @@ class AnalyzeUrl(
             requestHeaders["User-Agent"] = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
         }
         val postDomain = getSubDomain(urlStr)
-        if (enabledCookieJar) {
-            CookieStore.getCookie(postDomain).takeIf { it.isNotBlank() }?.let { cookie ->
-                val headerCookie = requestHeaders["Cookie"]
-                requestHeaders["Cookie"] = if (headerCookie.isNullOrBlank()) {
-                    cookie
-                } else {
-                    mergeCookies(cookie, headerCookie)
-                }
+        CookieStore.getCookie(postDomain).takeIf { it.isNotBlank() }?.let { cookie ->
+            val headerCookie = requestHeaders["Cookie"]
+            requestHeaders["Cookie"] = if (headerCookie.isNullOrBlank()) {
+                cookie
+            } else {
+                mergeCookies(cookie, headerCookie)
             }
+        }
+        if (!enabledCookieJar) {
+            requestHeaders[com.morealm.app.domain.http.CookieManager.cookieJarHeader] = "false"
         }
         return runCatching {
             runBlocking(coroutineContext) {

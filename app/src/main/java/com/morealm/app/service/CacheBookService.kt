@@ -13,6 +13,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import com.morealm.app.core.log.AppLog
 import com.morealm.app.domain.db.BookSourceDao
+import com.morealm.app.domain.db.BookDao
 import com.morealm.app.domain.db.CacheDao
 import com.morealm.app.domain.db.ChapterDao
 import com.morealm.app.domain.entity.Cache
@@ -111,6 +112,7 @@ class CacheBookService : Service() {
     }
 
     @Inject lateinit var chapterDao: ChapterDao
+    @Inject lateinit var bookDao: BookDao
     @Inject lateinit var sourceDao: BookSourceDao
     @Inject lateinit var cacheDao: CacheDao
 
@@ -181,6 +183,8 @@ class CacheBookService : Service() {
                     return@launch
                 }
 
+                val book = bookDao.getById(bookId)
+
                 val chapters = withContext(Dispatchers.IO) {
                     chapterDao.getChaptersList(bookId)
                 }
@@ -236,8 +240,23 @@ class CacheBookService : Service() {
                             }
 
                             val nextUrl = chapters.getOrNull(chapter.index + 1)?.url
+                            val oldBookVariable = book?.variable
+                            val oldChapterVariable = chapter.variable
+                            val oldChapterTitle = chapter.title
                             val content = withTimeout(30_000L) {
-                                WebBook.getContentAwait(source, chapter.url, nextUrl)
+                                WebBook.getContentAwait(
+                                    source,
+                                    chapter.url,
+                                    nextUrl,
+                                    book = book,
+                                    chapter = chapter,
+                                )
+                            }
+                            if (book != null && book.variable != oldBookVariable) {
+                                bookDao.update(book)
+                            }
+                            if (chapter.variable != oldChapterVariable || chapter.title != oldChapterTitle) {
+                                chapterDao.update(chapter)
                             }
                             if (content.isNotBlank()) {
                                 cacheDao.insert(Cache(cacheKey, content, 0L))

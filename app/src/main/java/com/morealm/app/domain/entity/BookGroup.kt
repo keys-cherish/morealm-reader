@@ -31,4 +31,32 @@ data class BookGroup(
      * 非 null 时覆盖自动拼图封面；null 时 UI 回退到自动 2×2 九宫格。
      */
     val customCoverUrl: String? = null,
+    /** null 为「全部」书架文件夹；非空只组织对应自定义分组内的成员。 */
+    val shelfGroupId: String? = null,
 )
+
+/** 包括根目录自身；导入的异常环不会让删除、统计或面包屑陷入循环。 */
+fun folderSubtreeIds(groups: List<BookGroup>, roots: Set<String>): Set<String> {
+    val children = groups.groupBy { it.parentId }
+    val pending = java.util.ArrayDeque(roots)
+    val result = linkedSetOf<String>()
+    while (pending.isNotEmpty()) {
+        val id = pending.removeFirst()
+        if (!result.add(id)) continue
+        children[id].orEmpty().forEach { pending.add(it.id) }
+    }
+    return result
+}
+
+fun folderBreadcrumbs(groups: List<BookGroup>, folderId: String?): List<BookGroup> {
+    val byId = groups.associateBy { it.id }
+    val visited = hashSetOf<String>()
+    val result = ArrayList<BookGroup>()
+    var current = folderId
+    while (current != null && visited.add(current)) {
+        val group = byId[current] ?: break
+        result.add(group)
+        current = group.parentId
+    }
+    return result.asReversed()
+}

@@ -175,28 +175,26 @@ class ApplyPageScrollDeltaTest {
     // ─── 单次只跨 1 page 限制（fling 单帧大 delta）─────────────────
 
     @Test
-    fun `single frame huge delta - only crosses 1 page then clamps`() {
-        // 章 1 page 0，pageOffset=0；delta=-5000（fling 单帧极大）
-        // 预期：pageOffset = 5000 ≥ 1800 → moveToNext → pageOffset = 3200
-        // 仍 ≥ 新 pageH 1800 → clamp 到 1800（page 末，等下帧再跨）
+    fun `single frame huge delta - crosses as many pages as the distance`() {
+        // 章 1 page 0；delta=-5000 = 2 整页 + 1400，距离不丢
         val (state, factory, shifts) = setup()
 
         applyPageScrollDelta(state, factory, delta = -5000f)
 
-        assertEquals("单次只跨 1 page", 1, factory.pageIndex)
-        assertEquals("剩余 delta 被 clamp 到新 page 末", 1800f, state.pageOffset, 0.01f)
+        assertEquals(2, factory.pageIndex)
+        assertEquals(1400f, state.pageOffset, 0.01f)
         assertTrue("章内跨 1 page 无 chapterShift", shifts.isEmpty())
     }
 
     @Test
-    fun `single frame huge negative delta - cross 1 page backward then clamps`() {
-        val (state, factory, shifts) = setup()
+    fun `single frame huge negative delta - backward stops at chapter start when prev missing`() {
+        val (state, factory, shifts) = setup(prev = null)
         factory.moveToNext()  // page 1
         state.pageOffset = 100f
 
         applyPageScrollDelta(state, factory, delta = +5000f)
 
-        assertEquals("单次只跨 1 page backward", 0, factory.pageIndex)
+        assertEquals("退到章首，prev 未加载停住", 0, factory.pageIndex)
         assertEquals("剩余正 delta 被 clamp 到 0", 0f, state.pageOffset, 0.01f)
         assertTrue(shifts.isEmpty())
     }
@@ -324,7 +322,7 @@ class ApplyPageScrollDeltaTest {
     }
 
     @Test
-    fun `factory swap then immediate large delta - second cross requires new frame`() {
+    fun `factory swap then large delta - continues into next chapter in one frame`() {
         // 章 1 末页 + 一帧 delta=-3700 (跨 2 page 量级)
         // 期望：跨 1 page (到章 2 page 0) + 剩余 clamp 到新 pageH（章 2 page 0 末）
         // 下一帧 delta 继续才会再次跨
@@ -333,19 +331,10 @@ class ApplyPageScrollDeltaTest {
         state.pageOffset = 0f
 
         applyPageScrollDelta(state, factory, delta = -3700f)
-        // pageOffset = 3700 ≥ 1800 → moveToNext 跨章 + pageOffset = 1900
-        // 1900 ≥ 1800 → clamp 到 1800
-        assertEquals(2, state.currentChapterIndex)
-        assertEquals(0, factory.pageIndex)
-        assertEquals("clamp 到新 page 末，下帧再跨", 1800f, state.pageOffset, 0.01f)
-        assertEquals(listOf(+1), shifts)
-
-        // 下一帧：delta=-100，继续推过 → 跨到章 2 page 1（章内）
-        applyPageScrollDelta(state, factory, delta = -100f)
-        // pageOffset = 1900 ≥ 1800 → moveToNext 章内 → pageOffset = 100
+        // 3700 = 跨章 1800 + 章 2 page 0 的 1800 + 100
         assertEquals(2, state.currentChapterIndex)
         assertEquals(1, factory.pageIndex)
         assertEquals(100f, state.pageOffset, 0.01f)
-        assertEquals("下帧不再跨章（章 2 内 page 1）", listOf(+1), shifts)
+        assertEquals(listOf(+1), shifts)
     }
 }

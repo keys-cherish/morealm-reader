@@ -11,7 +11,11 @@ import com.morealm.app.domain.db.CookieDao
 import com.morealm.app.domain.db.TxtTocRuleDao
 import com.morealm.app.domain.http.CacheManager
 import com.morealm.app.domain.http.CookieStore
+import com.morealm.app.domain.image.SourceImageFetcher
+import com.morealm.app.domain.image.SourceImageKeyer
+import com.morealm.app.domain.image.SourceImageMarkupMapper
 import com.morealm.app.domain.parser.LocalBookParser
+import com.morealm.app.domain.repository.SourceRepository
 import com.morealm.app.domain.security.SignatureGuard
 import com.morealm.app.domain.sync.WebDavBackupRunner
 import com.morealm.app.domain.sync.WebDavBookProgressSync
@@ -35,6 +39,7 @@ class MoRealmApp : Application(), ImageLoaderFactory {
     @Inject lateinit var backupRunner: WebDavBackupRunner
     @Inject lateinit var database: com.morealm.app.domain.db.AppDatabase
     @Inject lateinit var snapshotManager: com.morealm.app.domain.db.snapshot.SnapshotManager
+    @Inject lateinit var sourceRepository: SourceRepository
 
     /**
      * App-scoped supervisor for fire-and-forget background work that
@@ -72,6 +77,12 @@ class MoRealmApp : Application(), ImageLoaderFactory {
         }.onFailure { AppLog.warn("App", "NativeOps preload failed: ${it.message}") }
         CacheManager.init(cacheDao)
         CookieStore.init(cookieDao)
+        // Source-aware image requests resolve each explicit source identity at most once and
+        // retain it in a bounded process-local cache. This keeps chapter/cover image loads from
+        // issuing one Room query per image while still avoiding any host-based source guessing.
+        com.morealm.app.domain.image.SourceImageContext.configureResolver { sourceIdentity ->
+            sourceRepository.getByUrl(sourceIdentity)
+        }
         CacheBook.init(cacheDao)
         // 章节正文 L1 内存缓存（50 MB LRU）注册 onTrimMemory hook，
         // 让低端机在系统内存吃紧时主动归还。CacheBook 读写时透传到本类。
@@ -166,6 +177,11 @@ class MoRealmApp : Application(), ImageLoaderFactory {
                     .maxSizeBytes(200L * 1024 * 1024)
                     .build()
             }
+            .components {
+                add(SourceImageMarkupMapper())
+                add(SourceImageKeyer())
+                add(SourceImageFetcher.Factory())
+            }
             .crossfade(true)
             .build()
     }
@@ -186,6 +202,17 @@ class MoRealmApp : Application(), ImageLoaderFactory {
         super.onTrimMemory(level)
         AppLog.info("App", "onTrimMemory level=$level")
         runCatching { com.morealm.app.domain.render.ImageCache.onTrimMemory(level) }
+        // 离开前台时只缩减可重建的背景缓存，不关闭后台听书或预读仍在使用的 EPUB 文件。
+        when (level) {
+            android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN,
+            android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ->
+                com.morealm.app.domain.render.BgImageManager.trimBackgrounds()
+            android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL,
+            android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND,
+            android.content.ComponentCallbacks2.TRIM_MEMORY_MODERATE,
+            android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE ->
+                com.morealm.app.domain.render.BgImageManager.clear()
+        }
         // Coil2 自带 ComponentCallbacks2 监听（内置 MemoryCache.trimMemory），仅在真危急时再
         // 手动 clear 兜底 —— 它的默认策略对 80 也只 trim 一半。注意必须精确匹配避免 UI_HIDDEN 误清。
         if (level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||

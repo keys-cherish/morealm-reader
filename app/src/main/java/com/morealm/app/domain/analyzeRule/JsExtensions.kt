@@ -1,9 +1,14 @@
 package com.morealm.app.domain.analyzeRule
 
+import android.content.Intent
+import android.net.Uri
 import android.util.Base64
 import android.provider.Settings
 import androidx.annotation.Keep
 import com.morealm.app.core.log.AppLog
+import com.morealm.app.domain.entity.Book
+import com.morealm.app.domain.entity.BookChapter
+import com.morealm.app.domain.entity.SearchBook
 import com.morealm.app.domain.entity.BookSource
 import com.morealm.app.domain.http.CacheManager
 import com.morealm.app.domain.http.CookieStore
@@ -14,11 +19,13 @@ import com.morealm.app.domain.http.okHttpClient
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.CancellationException
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.apache.commons.text.StringEscapeUtils
 import org.jsoup.Jsoup
 import java.io.File
+import java.io.IOException
 import java.net.URL
 import java.net.URLDecoder
 import java.net.URLEncoder
@@ -55,6 +62,9 @@ object JsExtensions {
          * 直接从外部调 JsExtensions 的方法时）。
          */
         val analyzeRule: AnalyzeRule? = null,
+        /** Chapter context for URL-level JS; ruleData remains the containing book. */
+        val chapter: BookChapter? = null,
+        val nextChapterUrl: String? = null,
     )
 
     private val runtimeStack = ThreadLocal<MutableList<RuntimeContext>>()
@@ -68,10 +78,12 @@ object JsExtensions {
         coroutineContext: CoroutineContext = EmptyCoroutineContext,
         ruleData: RuleDataInterface? = null,
         analyzeRule: AnalyzeRule? = null,
+        chapter: BookChapter? = null,
+        nextChapterUrl: String? = null,
         block: () -> T,
     ): T {
         val stack = runtimeStack.get() ?: mutableListOf<RuntimeContext>().also(runtimeStack::set)
-        stack.add(RuntimeContext(source, coroutineContext, ruleData, analyzeRule))
+        stack.add(RuntimeContext(source, coroutineContext, ruleData, analyzeRule, chapter, nextChapterUrl))
         try {
             return block()
         } finally {
@@ -104,6 +116,13 @@ object JsExtensions {
 
     /** 当前 JS 调用归属的 AnalyzeRule 实例（由 [AnalyzeRule.evalJS] 在 [withRuntimeContext] 时压栈）。 */
     private fun currentAnalyzeRule(): AnalyzeRule? = currentRuntimeContext()?.analyzeRule
+
+    /** Current chapter, whether supplied by AnalyzeRule or by an URL-level context. */
+    private fun currentChapter(): BookChapter? =
+        currentRuntimeContext()?.chapter ?: currentAnalyzeRule()?.currentChapter()
+
+    private fun currentNextChapterUrl(): String? =
+        currentRuntimeContext()?.nextChapterUrl ?: currentAnalyzeRule()?.currentNextChapterUrl()
 
     // ── AnalyzeRule 转发桥 ─────────────────────────────────────────────────────
     //
@@ -169,19 +188,63 @@ object JsExtensions {
     // ── Variable get/put (delegated to ruleData, matches AnalyzeUrl API) ──
 
     fun put(key: String, value: String): String {
-        val ruleData = currentRuleData()
-        if (ruleData != null) {
-            ruleData.putVariable(key, value)
-        } else {
-            getSource()?.put(key, value)
+        currentAnalyzeRule()?.let {
+            it.put(key, value)
+            return value
         }
+        currentChapter()?.let {
+            it.putVariable(key, value)
+            return value
+        }
+        currentRuleData()?.let {
+            it.putVariable(key, value)
+            return value
+        }
+        getSource()?.put(key, value)
         return value
     }
 
     fun get(key: String): String {
-        return currentRuleData()?.getVariable(key)?.takeIf { it.isNotEmpty() }
-            ?: getSource()?.get(key)?.takeIf { it.isNotEmpty() }
-            ?: ""
+        currentAnalyzeRule()?.let { return it.get(key) }
+        currentChapter()?.let { chapter ->
+            if (key == "title") return chapter.title
+            chapter.getVariable(key).takeIf { it.isNotEmpty() }?.let { return it }
+        }
+        currentRuleData()?.let { data ->
+            when (data) {
+                is Book -> if (key == "bookName") return data.title
+                is SearchBook -> if (key == "bookName") return data.name
+            }
+            data.getVariable(key).takeIf { it.isNotEmpty() }?.let { return it }
+        }
+        return getSource()?.get(key).orEmpty()
+    }
+
+    // ── Source login state ────────────────────────────────────────────────────
+    // These are explicit bridges to BookSource's public contract. Keeping the
+    // methods here avoids exposing arbitrary Java reflection to Rhino while
+    // allowing legacy login JS to use `java.getLoginInfo()` and friends.
+
+    fun getLoginInfo(): String? = getSource()?.getLoginInfo()
+
+    fun getLoginInfoMap(): Map<String, String>? = getSource()?.getLoginInfoMap()
+
+    fun putLoginInfo(info: String): Boolean = getSource()?.putLoginInfo(info) ?: false
+
+    fun removeLoginInfo() {
+        getSource()?.removeLoginInfo()
+    }
+
+    fun getLoginHeader(): String? = getSource()?.getLoginHeader()
+
+    fun getLoginHeaderMap(): Map<String, String>? = getSource()?.getLoginHeaderMap()
+
+    fun putLoginHeader(header: String) {
+        getSource()?.putLoginHeader(header)
+    }
+
+    fun removeLoginHeader() {
+        getSource()?.removeLoginHeader()
     }
 
     // ── HTTP ──
@@ -193,11 +256,17 @@ object JsExtensions {
             urlStr,
             source = getSource(),
             ruleData = currentRuleData(),
+            chapter = currentChapter(),
+            nextChapterUrl = currentNextChapterUrl(),
             coroutineContext = ctx,
         )
-        return runCatching {
+        return try {
             runBlocking(ctx) { analyzeUrl.getStrResponseAwait().body }
-        }.getOrElse { it.message }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            error.message
+        }
     }
 
     fun ajax(url: Any, callTimeout: Long?): String? = ajax(url)
@@ -230,12 +299,18 @@ object JsExtensions {
             urlStr,
             source = getSource(),
             ruleData = currentRuleData(),
+            chapter = currentChapter(),
+            nextChapterUrl = currentNextChapterUrl(),
             coroutineContext = ctx,
             headerMapF = headerMap,
         )
-        return runCatching {
+        return try {
             runBlocking(ctx) { analyzeUrl.getStrResponseAwait() }
-        }.getOrElse { StrResponse(urlStr, it.message ?: "") }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            StrResponse(urlStr, error.message ?: "")
+        }
     }
 
     fun getStrResponse(urlStr: String): StrResponse = connect(urlStr)
@@ -246,11 +321,17 @@ object JsExtensions {
             urlStr,
             source = getSource(),
             ruleData = currentRuleData(),
+            chapter = currentChapter(),
+            nextChapterUrl = currentNextChapterUrl(),
             coroutineContext = ctx,
         )
-        return runCatching {
+        return try {
             runBlocking(ctx) { analyzeUrl.getByteArrayAwait() }
-        }.getOrElse { ByteArray(0) }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Throwable) {
+            ByteArray(0)
+        }
     }
 
     fun ajaxAll(urlList: Array<String>): Array<StrResponse> = ajaxAll(urlList, false)
@@ -259,10 +340,20 @@ object JsExtensions {
         val ctx = currentCoroutineContext()
         val source = getSource()
         val ruleData = currentRuleData()
+        val analyzeRule = currentAnalyzeRule()
+        val chapter = currentChapter()
+        val nextChapterUrl = currentNextChapterUrl()
         return runBlocking(ctx) {
             urlList.map { url ->
                 async {
-                    withRuntimeContext(source, ctx, ruleData) {
+                    withRuntimeContext(
+                        source = source,
+                        coroutineContext = ctx,
+                        ruleData = ruleData,
+                        analyzeRule = analyzeRule,
+                        chapter = chapter,
+                        nextChapterUrl = nextChapterUrl,
+                    ) {
                         connect(url)
                     }
                 }
@@ -719,10 +810,10 @@ object JsExtensions {
     }
 
     fun openVideoPlayer(url: String, title: String, isFloat: Boolean) {
-        AppLog.warn(
-            "JsExtensions",
-            "openVideoPlayer requested by source '${getSource()?.bookSourceName ?: ""}': $title $url",
-        )
+        // The source protocol only promises a player request. Delegate to the
+        // platform's video handler; `isFloat` is intentionally advisory because
+        // an external player may not support a floating-window mode.
+        openUrl(url, "video/*")
     }
 
     fun openUrl(url: String) {
@@ -730,80 +821,166 @@ object JsExtensions {
     }
 
     fun openUrl(url: String, mimeType: String? = null) {
-        AppLog.warn(
-            "JsExtensions",
-            "openUrl requested by source '${getSource()?.bookSourceName ?: ""}': $url",
-        )
+        val context = runCatching { com.morealm.app.MoRealmApp.instance }.getOrNull() ?: run {
+            AppLog.warn("JsExtensions", "openUrl unavailable before application initialization: $url")
+            return
+        }
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            mimeType?.takeIf { it.isNotBlank() }?.let { type = it }
+        }
+        runCatching { context.startActivity(intent) }
+            .onFailure {
+                AppLog.warn(
+                    "JsExtensions",
+                    "openUrl failed for source '${getSource()?.bookSourceName ?: ""}': ${it.message}",
+                )
+            }
     }
 
-    fun importScript(path: String): String = readTxtFile(path)
+    /**
+     * Read a source script from HTTP(S) or from the source-private cache.
+     *
+     * Legado's contract returns the script contents and fails when the result
+     * is empty. The old MoRealm bridge treated every argument as a local,
+     * unrestricted filesystem path, so remote jsLib/importScript rules could
+     * never work and a missing file was silently accepted.
+     */
+    fun importScript(path: String): String {
+        val result = if (path.isHttpUrl()) cacheFile(path) else readTxtFile(path)
+        if (result.isBlank()) {
+            throw IllegalArgumentException("$path content is missing or empty")
+        }
+        return result
+    }
 
-    fun getVerificationCode(imageUrl: String): String = ""
+    fun getVerificationCode(imageUrl: String): String {
+        return com.morealm.app.ui.source.VerificationCodeLauncher.await(
+            context = com.morealm.app.MoRealmApp.instance,
+            imageUrl = imageUrl,
+            source = getSource(),
+            coroutineContext = currentCoroutineContext(),
+        )
+    }
 
     fun cacheFile(urlStr: String): String = cacheFile(urlStr, 0)
 
     fun cacheFile(urlStr: String, saveTime: Int): String {
+        require(urlStr.isHttpUrl()) { "cacheFile requires an HTTP(S) URL" }
         val key = md5Encode16(urlStr)
-        CacheManager.get(key)?.takeIf { File(it).exists() }?.let { return it }
-        val suffix = urlStr.substringBefore('?')
-            .substringAfterLast('.', "cache")
-            .takeIf { it.length in 1..8 }
-            ?: "cache"
-        val file = File(com.morealm.app.MoRealmApp.instance.cacheDir, "source_files/$key.$suffix")
-        file.parentFile?.mkdirs()
-        file.writeBytes(getByteArray(urlStr))
-        CacheManager.put(key, file.absolutePath, saveTime)
-        return file.absolutePath
+        val store = sourceFileStore()
+        val cached = runCatching { CacheManager.get(key) }.getOrNull()
+            ?.let { path ->
+                runCatching { store.resolve(path) }.getOrNull()
+                    ?.takeIf { store.belongsToSource(it) && it.isFile }
+            }
+        if (cached != null) {
+            return readTxtFile(cached.absolutePath)
+        }
+
+        val path = downloadFile(urlStr)
+        runCatching { CacheManager.put(key, path, saveTime) }
+        return readTxtFile(path)
     }
 
-    fun downloadFile(url: String): String = cacheFile(url)
+    fun downloadFile(url: String): String {
+        require(url.isHttpUrl()) { "downloadFile requires an HTTP(S) URL" }
+        val key = md5Encode16(url)
+        val suffix = sourceFileSuffix(url, "cache")
+        val file = sourceFileStore().child("downloads/$key.$suffix")
+        val bytes = getByteArray(url)
+        if (bytes.isEmpty()) {
+            throw IOException("Download returned no bytes: $url")
+        }
+        sourceFileStore().writeAtomically(file, bytes)
+        return file.absolutePath
+    }
 
     fun downloadFile(content: String, url: String): String {
         val key = md5Encode16(url)
-        val suffix = url.substringBefore('?')
-            .substringAfterLast('.', "txt")
-            .takeIf { it.length in 1..8 }
-            ?: "txt"
-        val file = File(com.morealm.app.MoRealmApp.instance.cacheDir, "source_files/$key.$suffix")
-        file.parentFile?.mkdirs()
-        file.writeText(content, Charsets.UTF_8)
-        CacheManager.put(key, file.absolutePath, 0)
+        val suffix = sourceFileSuffix(url, "txt")
+        val file = sourceFileStore().child("downloads/$key.$suffix")
+        sourceFileStore().writeAtomically(file, content.toByteArray(Charsets.UTF_8))
+        runCatching { CacheManager.put(key, file.absolutePath, 0) }
         return file.absolutePath
     }
 
-    fun getFile(path: String): File = File(path)
+    fun getFile(path: String): File = sourceFileStore().resolve(path)
 
-    fun readFile(path: String): ByteArray? = runCatching { File(path).readBytes() }.getOrNull()
+    fun readFile(path: String): ByteArray? {
+        val file = getFile(path)
+        return runCatching { file.readBytes() }.getOrNull()
+    }
 
     fun readTxtFile(path: String): String = readTxtFile(path, "UTF-8")
 
     fun readTxtFile(path: String, charsetName: String): String {
-        return runCatching { File(path).readText(charset(charsetName)) }.getOrDefault("")
+        val file = getFile(path)
+        return runCatching { file.readText(charset(charsetName)) }.getOrDefault("")
     }
 
-    fun deleteFile(path: String): Boolean = runCatching { File(path).delete() }.getOrDefault(false)
+    fun deleteFile(path: String): Boolean {
+        val file = getFile(path)
+        return runCatching { file.deleteRecursively() }.getOrDefault(false)
+    }
 
-    fun unzipFile(zipPath: String): String = zipPath
-    fun un7zFile(zipPath: String): String = zipPath
-    fun unrarFile(zipPath: String): String = zipPath
-    fun unArchiveFile(zipPath: String): String = zipPath
+    fun unzipFile(zipPath: String): String = unArchiveFile(zipPath)
+    fun un7zFile(zipPath: String): String = unArchiveFile(zipPath)
+    fun unrarFile(zipPath: String): String = unArchiveFile(zipPath)
+
+    fun unArchiveFile(zipPath: String): String {
+        if (zipPath.isBlank()) throw IllegalArgumentException("Archive path is empty")
+        val store = sourceFileStore()
+        val archive = store.resolve(zipPath)
+        if (!archive.isFile) throw IOException("Archive file does not exist: $zipPath")
+        val output = store.archiveOutput(archive)
+        SourceArchiveSupport.extract(archive, output)
+        return output.absolutePath
+    }
+
     fun getTxtInFolder(path: String): String {
-        return runCatching {
-            File(path).walkTopDown()
-                .filter { it.isFile && it.extension.equals("txt", true) }
+        if (path.isBlank()) return ""
+        val folder = getFile(path)
+        if (!folder.isDirectory) return ""
+        return try {
+            folder.walkTopDown()
+                .filter { it.isFile }
+                .sortedBy { it.relativeTo(folder).path }
                 .joinToString("\n") { it.readText(Charsets.UTF_8) }
-        }.getOrDefault("")
+        } finally {
+            // The reference implementation treats this as a temporary archive
+            // output and removes it after reading. The path is already bounded
+            // to source_files, so cleanup cannot touch app/user files.
+            folder.deleteRecursively()
+        }
     }
 
-    fun getZipStringContent(url: String, path: String): String = ""
-    fun getZipStringContent(url: String, path: String, charsetName: String): String = ""
-    fun getRarStringContent(url: String, path: String): String = ""
-    fun getRarStringContent(url: String, path: String, charsetName: String): String = ""
-    fun get7zStringContent(url: String, path: String): String = ""
-    fun get7zStringContent(url: String, path: String, charsetName: String): String = ""
-    fun getZipByteArrayContent(url: String, path: String): ByteArray? = null
-    fun getRarByteArrayContent(url: String, path: String): ByteArray? = null
-    fun get7zByteArrayContent(url: String, path: String): ByteArray? = null
+    fun getZipStringContent(url: String, path: String): String =
+        getZipByteArrayContent(url, path)?.toString(Charsets.UTF_8).orEmpty()
+
+    fun getZipStringContent(url: String, path: String, charsetName: String): String =
+        getZipByteArrayContent(url, path)?.toString(charset(charsetName)).orEmpty()
+
+    fun getRarStringContent(url: String, path: String): String =
+        getRarByteArrayContent(url, path)?.toString(Charsets.UTF_8).orEmpty()
+
+    fun getRarStringContent(url: String, path: String, charsetName: String): String =
+        getRarByteArrayContent(url, path)?.toString(charset(charsetName)).orEmpty()
+
+    fun get7zStringContent(url: String, path: String): String =
+        get7zByteArrayContent(url, path)?.toString(Charsets.UTF_8).orEmpty()
+
+    fun get7zStringContent(url: String, path: String, charsetName: String): String =
+        get7zByteArrayContent(url, path)?.toString(charset(charsetName)).orEmpty()
+
+    fun getZipByteArrayContent(url: String, path: String): ByteArray? =
+        readArchiveEntry(url, path, SourceArchiveSupport.Format.ZIP)
+
+    fun getRarByteArrayContent(url: String, path: String): ByteArray? =
+        readArchiveEntry(url, path, SourceArchiveSupport.Format.LIBARCHIVE)
+
+    fun get7zByteArrayContent(url: String, path: String): ByteArray? =
+        readArchiveEntry(url, path, SourceArchiveSupport.Format.LIBARCHIVE)
 
     fun toNumChapter(s: String?): String? = s
 
@@ -813,9 +990,79 @@ object JsExtensions {
 
     fun getReadBookConfig(): String = "{}"
     fun getReadBookConfigMap(): Map<String, Any> = emptyMap()
-    fun getThemeMode(): String = "followSystem"
+    /**
+     * Legado-compatible theme mode: 0 follows the system, 1 is light, 2 is
+     * dark and 3 is the e-ink theme. Keep this synchronous because source JS
+     * host calls are synchronous and the theme preference mirrors DataStore in
+     * the app's `morealm_theme` SharedPreferences.
+     */
+    fun getThemeMode(): String = runCatching {
+        val preferences = com.morealm.app.MoRealmApp.instance.getSharedPreferences(
+            "morealm_theme",
+            android.content.Context.MODE_PRIVATE,
+        )
+        val followSystem = if (preferences.contains("follow_system_theme")) {
+            preferences.getBoolean("follow_system_theme", false)
+        } else {
+            // Same first-install default as AppPreferences.getFollowSystemThemeSync.
+            !preferences.contains("active_theme_id")
+        }
+        when {
+            followSystem -> "0"
+            preferences.getString("active_theme_id", "") == "eink" -> "3"
+            preferences.getBoolean("active_theme_is_night", false) -> "2"
+            else -> "1"
+        }
+    }.getOrDefault("0")
     fun getThemeConfig(): String = "{}"
     fun getThemeConfigMap(): Map<String, Any?> = emptyMap()
+
+    private fun sourceFileStore(): SourceFileStore = SourceFileStore(
+        com.morealm.app.MoRealmApp.instance.cacheDir,
+        SourceFileStore.sourceKey(getSource()?.bookSourceUrl),
+    )
+
+    private fun readArchiveEntry(
+        urlOrPath: String,
+        path: String,
+        format: SourceArchiveSupport.Format,
+    ): ByteArray? {
+        val store = sourceFileStore()
+        val archive = when {
+            urlOrPath.isHttpUrl() -> store.resolve(downloadFile(urlOrPath))
+            else -> {
+                val local = store.resolve(urlOrPath).takeIf { it.isFile }
+                if (local != null) {
+                    local
+                } else {
+                    val bytes = decodeArchiveHex(urlOrPath)
+                    val input = store.child("archives/input-${md5Encode16(urlOrPath)}.bin")
+                    store.writeAtomically(input, bytes)
+                    input
+                }
+            }
+        }
+        return SourceArchiveSupport.readEntry(archive, path, format)
+    }
+
+    private fun decodeArchiveHex(value: String): ByteArray {
+        val text = value.trim()
+        if (text.isEmpty() || text.length % 2 != 0 || !text.matches(HEX_PATTERN)) {
+            throw IOException("Archive input is neither a source cache path nor a hexadecimal archive")
+        }
+        return hexDecodeToByteArray(text)
+    }
+
+    private fun sourceFileSuffix(url: String, fallback: String): String {
+        val suffix = url.substringBefore('?')
+            .substringBefore('#')
+            .substringAfterLast('.', "")
+            .takeIf { it.length in 1..8 && it.all { char -> char.isLetterOrDigit() } }
+        return suffix ?: fallback
+    }
+
+    private fun String.isHttpUrl(): Boolean =
+        startsWith("http://", ignoreCase = true) || startsWith("https://", ignoreCase = true)
 
     private fun headersToMap(headers: Any?): Map<String, String> {
         return when (headers) {
@@ -836,6 +1083,8 @@ object JsExtensions {
 
     private const val DEFAULT_USER_AGENT =
         "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+
+    private val HEX_PATTERN = Regex("[0-9a-fA-F]+")
 }
 
 /**
@@ -860,18 +1109,21 @@ class SymmetricCryptoHelper(
     }
 
     fun decrypt(data: String): ByteArray {
-        val cipher = getCipher(Cipher.DECRYPT_MODE)
-        return cipher.doFinal(Base64.decode(data, Base64.DEFAULT))
+        return decrypt(Base64.decode(data, Base64.DEFAULT))
     }
+
+    // 图片脚本收到原始响应字节；把它强转为字符串会损坏密文，必须保留字节入口。
+    fun decrypt(data: ByteArray): ByteArray = getCipher(Cipher.DECRYPT_MODE).doFinal(data)
 
     fun decryptStr(data: String): String {
-        return String(decrypt(data))
+        return String(decrypt(data), Charsets.UTF_8)
     }
 
-    fun encrypt(data: String): ByteArray {
-        val cipher = getCipher(Cipher.ENCRYPT_MODE)
-        return cipher.doFinal(data.toByteArray())
-    }
+    fun decryptStr(data: ByteArray): String = String(decrypt(data), Charsets.UTF_8)
+
+    fun encrypt(data: String): ByteArray = encrypt(data.toByteArray(Charsets.UTF_8))
+
+    fun encrypt(data: ByteArray): ByteArray = getCipher(Cipher.ENCRYPT_MODE).doFinal(data)
 
     fun encryptBase64(data: String): String {
         return Base64.encodeToString(encrypt(data), Base64.NO_WRAP)

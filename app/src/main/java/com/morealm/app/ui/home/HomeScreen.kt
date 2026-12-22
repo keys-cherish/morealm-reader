@@ -72,6 +72,7 @@ import com.composables.icons.lucide.Palette
 import com.composables.icons.lucide.Search
 import com.morealm.app.R
 import com.morealm.app.domain.entity.Book
+import com.morealm.app.domain.image.sourceImageModel
 import com.morealm.app.domain.repository.DailyQuote
 import com.morealm.app.presentation.home.HomeViewModel
 import com.morealm.app.ui.theme.LocalMoRealmColors
@@ -471,7 +472,12 @@ private fun ContinueReadingBookItem(
                     val cover = book.displayCoverUrl
                     if (!cover.isNullOrBlank()) {
                         AsyncImage(
-                            model = cover,
+                            model = sourceImageModel(
+                                url = cover,
+                                sourceIdentity = book.sourceUrl ?: book.sourceId ?: book.origin,
+                                book = book,
+                                isCover = true,
+                            ),
                             contentDescription = book.title,
                             contentScale = ContentScale.Crop,
                             modifier = Modifier.fillMaxSize(),
@@ -637,7 +643,12 @@ private fun ReadingHistoryRow(
             val cover = book.displayCoverUrl
             if (!cover.isNullOrBlank()) {
                 AsyncImage(
-                    model = cover,
+                    model = sourceImageModel(
+                        url = cover,
+                        sourceIdentity = book.sourceUrl ?: book.sourceId ?: book.origin,
+                        book = book,
+                        isCover = true,
+                    ),
                     contentDescription = book.title,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize(),

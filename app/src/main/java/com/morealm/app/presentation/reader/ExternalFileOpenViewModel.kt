@@ -9,6 +9,7 @@ import com.morealm.app.core.log.AppLog
 import com.morealm.app.domain.entity.Book
 import com.morealm.app.domain.entity.BookFormat
 import com.morealm.app.domain.parser.LocalBookStorage
+import com.morealm.app.domain.parser.EpubParser
 import com.morealm.app.domain.repository.BookRepository
 import com.morealm.app.domain.storage.BookFileHealthChecker
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -31,8 +32,8 @@ import javax.inject.Inject
  * 进程重启即失效，**必须**复制才能再次打开。此处保留 saveAsLocal 是有意为之。
  *
  * 与 ShelfImportController.importLocalBook 的区别：那条是书架 UI 的 fire-and-forget（靠状态广播），
- * 这条是 **suspend 返回 bookId** 供外部打开拿到后导航阅读器。metadata/cover 不在此同步补，
- * 走 BookFormatProbe / 后续打开兜底，避免阻塞首屏。
+ * 这条是 **suspend 返回 bookId** 供外部打开拿到后导航阅读器。EPUB 元数据在同一次后台导入
+ * 中补齐；格式探测只决定阅读入口，不负责写入书名或封面。
  */
 @HiltViewModel
 class ExternalFileOpenViewModel @Inject constructor(
@@ -71,14 +72,28 @@ class ExternalFileOpenViewModel @Inject constructor(
                 return@withContext Result.Failed
             }
             // 去重：同文件 hash 复用同 path → 命中已有书直接打开，不重复建。
+            val title = name.substringBeforeLast('.').trim().ifBlank { name }
             bookRepo.findByLocalPath(localUri.toString())?.let {
+                if (format == BookFormat.EPUB && (it.coverUrl.isNullOrBlank() || it.title == title)) {
+                    extractEpubMetadata(localUri)?.let { bundle ->
+                        // 只补缺失元数据，不用整行旧快照覆盖阅读进度和用户改名。
+                        bookRepo.fillExternalMetadata(it.id, title, bundle.metadata.title,
+                            bundle.metadata.author, bundle.metadata.description, bundle.metadata.subject,
+                            bundle.coverPath, bundle.isComic)
+                    }
+                }
                 AppLog.info("ExtOpen", "Reuse existing book: ${it.title}")
                 return@withContext Result.Ok(it.id)
             }
-            val title = name.substringBeforeLast('.').trim().ifBlank { name }
+            val metadata = if (format == BookFormat.EPUB) extractEpubMetadata(localUri) else null
             val book = Book(
                 id = UUID.randomUUID().toString(),
-                title = title,
+                title = metadata?.metadata?.title?.takeIf { it.isNotBlank() } ?: title,
+                author = metadata?.metadata?.author.orEmpty(),
+                description = metadata?.metadata?.description.orEmpty(),
+                kind = metadata?.metadata?.subject.orEmpty(),
+                coverUrl = metadata?.coverPath,
+                isComic = metadata?.isComic ?: false,
                 localPath = localUri.toString(),
                 format = format,
                 addedAt = System.currentTimeMillis(),
@@ -87,10 +102,21 @@ class ExternalFileOpenViewModel @Inject constructor(
             bookRepo.insert(book)
             AppLog.info("ExtOpen", "Imported & inserted: $title ($format)")
             Result.Ok(book.id)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             AppLog.error("ExtOpen", "importAndOpen failed: ${e.message}", e)
             Result.Failed
         }
+    }
+
+    private fun extractEpubMetadata(uri: Uri): EpubParser.ImportBundle? = try {
+        EpubParser.extractAllForImport(context, uri)
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        AppLog.warn("ExtOpen", "EPUB metadata extraction failed: ${e.message}")
+        null
     }
 
     /** content:// 先 query DISPLAY_NAME（QQ/微信常无扩展名路径）；回退 DocumentFile / lastPathSegment。 */

@@ -93,12 +93,6 @@ android {
         // androidTest（Compose UI test）—— P3-2 引入；默认 AndroidJUnit4Runner
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
-        // Native ABI 过滤：覆盖现代 arm64 / 老设备 arm32 / 模拟器 + Chromebook。
-        // x86 已淘汰（NDK r17+ Google 弃用 32-bit x86）。
-        ndk {
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
-        }
-
         // CMake 编译选项：-O3 优化、隐藏符号、关 RTTI / 异常以缩减 .so 体积 +
         // 抬高静态分析门槛；c++_static 让 libc++ 静态链接避免运行时 .so 依赖。
         externalNativeBuild {
@@ -120,12 +114,21 @@ android {
         }
     }
 
+    val supportedAbis = listOf("arm64-v8a", "armeabi-v7a", "x86_64")
     buildTypes {
         debug {
-            applicationIdSuffix = ".debug"
+            // 每个测试进程保留独立的书库、持久化设置和 FileProvider，正式包不参与分槽。
+            val slot = providers.gradleProperty("readerSlot").orNull
+            require(slot == null || slot.matches(Regex("[a-z][a-z0-9_]{0,23}"))) { "无效的 readerSlot" }
+            applicationIdSuffix = if (slot == null) ".debug" else ".debug.$slot"
+            // 仅显式指定的本机调试构建缩减 ABI，避免日常迭代重复编译、打包其他平台。
+            val abi = providers.gradleProperty("readerAbi").orNull
+            require(abi == null || abi in supportedAbis) { "无效的 readerAbi" }
+            ndk.abiFilters += if (abi == null) supportedAbis else listOf(abi)
             isDebuggable = true
         }
         release {
+            ndk.abiFilters += supportedAbis
             isMinifyEnabled = true
             isShrinkResources = true
             if (hasReleaseSigning) {
@@ -223,6 +226,7 @@ dependencies {
 
     // Network
     implementation(libs.okhttp)
+    implementation(libs.okhttp.brotli)
     implementation(libs.jsoup)
     implementation(libs.jsoupxpath)
     implementation(libs.jsonpath)

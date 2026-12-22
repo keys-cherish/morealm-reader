@@ -10,6 +10,7 @@ import com.morealm.app.domain.entity.BookFormat
 import com.morealm.app.domain.entity.BookSource
 import com.morealm.app.domain.entity.Bookmark
 import com.morealm.app.domain.entity.BookChapter
+import com.morealm.app.domain.reader.ChapterContentLoader
 import com.morealm.app.domain.preference.AppPreferences
 import com.morealm.app.domain.repository.BookRepository
 import com.morealm.app.domain.repository.BookmarkRepository
@@ -28,11 +29,15 @@ import com.morealm.app.widget.WidgetUpdater
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.TimeoutCancellationException
 import com.morealm.app.core.text.cleanContentForTts
 import javax.inject.Inject
 
@@ -117,6 +122,7 @@ class ReaderViewModel @Inject constructor(
     private val replaceRuleRepo: ReplaceRuleRepository,
     private val styleRepo: com.morealm.app.domain.repository.ReaderStyleRepository,
     private val sourceRepo: SourceRepository,
+    private val chapterContentLoader: ChapterContentLoader,
     private val progressSync: com.morealm.app.domain.sync.WebDavBookProgressSync,
     private val fontRepo: com.morealm.app.domain.font.FontRepository,
     /** 换源控制器依赖 —— 详情页与阅读器各持一个 ChangeSourceController 实例（见其 KDoc）。 */
@@ -170,7 +176,7 @@ class ReaderViewModel @Inject constructor(
         // P1-B WebDav progress sync hook — `maybeUpload` self-throttles on
         // chapter-index change so scroll-only progress saves don't hit the
         // network, and is a no-op when the user has the toggle off.
-        onProgressSaved = { book, p -> progressSync.maybeUpload(book, p) },
+        onProgressSaved = { book, p -> progressSync.scheduleUpload(book, p) },
         shared = sharedState,
         chapterProvider = { chapter },
     )
@@ -621,6 +627,8 @@ class ReaderViewModel @Inject constructor(
     val readAloudPageTurn = _readAloudPageTurn.asSharedFlow()
     private var readAloudParagraphPositions: List<Int>? = null
     private var visibleReadAloudChapterPosition: Int = -1
+    /** Current-chapter content recovery launched when TTS is pressed during loading. */
+    private var ttsContentLoadJob: Job? = null
 
     /**
      * Set when a TTS-driven chapter transition is in flight: either the host finished
@@ -644,31 +652,162 @@ class ReaderViewModel @Inject constructor(
     fun ttsPlayPause() {
         // TTS-DIAG #1 — entry point. If this line never appears in the log,
         // the click never reached the VM; check the Reader UI button wiring.
-        val content = chapter.chapterContent.value
-        val title = chapter.chapters.value.getOrNull(chapter.currentChapterIndex.value)?.title ?: ""
+        AppLog.info("TTS", "VM.ttsPlayPause: isPlaying=${tts.ttsPlaying.value}")
+        if (tts.ttsPlaying.value) {
+            // A pause must be immediate and must not wait behind a chapter reload.
+            tts.ttsPause()
+            return
+        }
+        startTtsForCurrentChapter(
+            startPosition = visibleReadAloudChapterPosition.takeIf { it >= 0 },
+        )
+    }
+
+    private fun startTtsForCurrentChapter(startPosition: Int?) {
+        ttsContentLoadJob?.cancel()
+        ttsContentLoadJob = null
+        val currentBook = chapter.book.value
+        val currentIndex = chapter.currentChapterIndex.value
+        // Capture the list and selected row together. Re-reading chapters later
+        // on IO could combine the old selected chapter with a newly reparsed or
+        // newly switched source list.
+        val currentChapters = chapter.chapters.value
+        val currentChapter = currentChapters.getOrNull(currentIndex)
+        val requestIdentity = TtsRequestIdentity.from(currentBook, currentIndex, currentChapter)
+        val chapterLoading = chapter.loading.value
+        val rawContent = chapter.chapterContent.value
+        val content = TtsContentPreparation.clean(rawContent)
+        val title = currentChapter?.title ?: ""
+        val chapterUrl = currentChapter?.url.orEmpty()
         val positions = readAloudParagraphPositions
         AppLog.info(
             "TTS",
-            "VM.ttsPlayPause: isPlaying=${tts.ttsPlaying.value}, " +
-                "book='${chapter.book.value?.title ?: ""}', chapter='$title', " +
-                "contentLen=${content.length}, positions=${positions?.size ?: -1}, " +
-                "startPos=${visibleReadAloudChapterPosition}",
+            "VM.startTtsForCurrentChapter: book='${currentBook?.title ?: ""}', " +
+                "chapter='$title', contentLen=${rawContent.length}, cleanedLen=${content.length}, " +
+                "positions=${positions?.size ?: -1}, startPos=${startPosition ?: 0}",
         )
-        tts.ttsPlayPause(
-            displayedContent = content.cleanContentForTts(),
-            bookTitle = chapter.book.value?.title ?: "",
-            chapterTitle = title,
-            coverUrl = chapter.book.value?.coverUrl,
-            startChapterPosition = visibleReadAloudChapterPosition
-                .takeIf { tts.ttsPlaying.value.not() && it >= 0 },
-            paragraphPositions = positions,
-            bookId = chapter.book.value?.id,
-            chapterIndex = chapter.currentChapterIndex.value,
+
+        if (!chapterLoading && !TtsContentPreparation.needsChapterReload(rawContent, chapterUrl)) {
+            sendCurrentChapterToTts(
+                content = content,
+                book = currentBook,
+                chapter = currentChapter,
+                chapterIndex = currentIndex,
+                startPosition = startPosition,
+                paragraphPositions = positions,
+            )
+            return
+        }
+
+        // The first frame of a reader can expose an empty chapterContent while
+        // ReaderChapterController is still fetching the same chapter. Reload
+        // through the shared loader, using the current in-memory chapter list,
+        // then send one LoadAndPlay command with the recovered text.
+        ttsContentLoadJob?.cancel()
+        ttsContentLoadJob = viewModelScope.launch(Dispatchers.IO) {
+            val book = currentBook
+            val selectedChapter = currentChapter
+            val chapters = currentChapters
+            val loaded = if (book != null && selectedChapter != null) {
+                try {
+                    withTimeout(TTS_CONTENT_LOAD_TIMEOUT_MS) {
+                        chapterContentLoader.loadAndTransform(
+                            book = book,
+                            chapter = selectedChapter,
+                            indexInList = currentIndex,
+                            allChapters = chapters,
+                        )
+                    }
+                } catch (timeout: TimeoutCancellationException) {
+                    AppLog.warn(
+                        "TTS",
+                        "current chapter reload timed out idx=$currentIndex: ${timeout.message}",
+                    )
+                    TtsEventBus.sendEvent(
+                        TtsEventBus.Event.Error("朗读内容加载超时，请稍后重试", canOpenSettings = false),
+                    )
+                    return@launch
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (e: Exception) {
+                    AppLog.warn(
+                        "TTS",
+                        "current chapter reload failed idx=$currentIndex: ${e.message?.take(160)}",
+                    )
+                    null
+                }
+            } else {
+                null
+            }
+            val recovered = loaded?.let(TtsContentPreparation::clean)
+                ?.takeIf(TtsContentPreparation::hasReadableText)
+
+            withContext(Dispatchers.Main.immediate) {
+                // A chapter switch or stop may have happened while the network
+                // request was in flight. Do not send stale content to the host.
+                val latestBook = chapter.book.value
+                val latestIndex = chapter.currentChapterIndex.value
+                val latestChapter = chapter.chapters.value.getOrNull(latestIndex)
+                if (!requestIdentity.matches(latestBook, latestIndex, latestChapter)) {
+                    return@withContext
+                }
+                val speakContent = recovered
+                    ?: content.takeIf {
+                        !chapterLoading && TtsContentPreparation.hasReadableText(it)
+                    }
+                if (speakContent == null) {
+                    val message = if (loaded == null) {
+                        "朗读内容加载失败，请稍后重试"
+                    } else {
+                        "本章节没有可朗读内容"
+                    }
+                    TtsEventBus.sendEvent(
+                        TtsEventBus.Event.Error(message, canOpenSettings = false),
+                    )
+                    return@withContext
+                }
+                sendCurrentChapterToTts(
+                    content = speakContent,
+                    book = book,
+                    chapter = selectedChapter,
+                    chapterIndex = currentIndex,
+                    startPosition = startPosition,
+                    // The reload path has its own coordinate space. Let the
+                    // host derive sequential positions instead of applying
+                    // stale renderer offsets from the empty/previous content.
+                    paragraphPositions = null,
+                )
+            }
+        }
+    }
+
+    private fun sendCurrentChapterToTts(
+        content: String,
+        book: Book?,
+        chapter: BookChapter?,
+        chapterIndex: Int,
+        startPosition: Int?,
+        paragraphPositions: List<Int>?,
+    ) {
+        tts.ttsPlay(
+            displayedContent = content,
+            bookTitle = book?.title ?: "",
+            chapterTitle = chapter?.title ?: "",
+            coverUrl = book?.coverUrl,
+            startChapterPosition = startPosition,
+            paragraphPositions = paragraphPositions,
+            bookId = book?.id,
+            chapterIndex = chapterIndex,
             onChapterFinished = { _readAloudPageTurn.tryEmit(1) },
         )
     }
 
-    fun ttsStop() { tts.ttsStop(); _isTtsPanelVisible.value = false }
+    fun ttsStop() {
+        ttsContentLoadJob?.cancel()
+        ttsContentLoadJob = null
+        tts.ttsStop()
+        _isTtsPanelVisible.value = false
+    }
 
     fun setChineseConvertMode(mode: Int) {
         // [DIAGNOSTIC 2026-05-10] 临时排查繁简反复切换后仍是繁体的问题，复现后删除。
@@ -756,6 +895,7 @@ class ReaderViewModel @Inject constructor(
          * 的节奏，又不会让 anchor 长时间陈旧（用户真停下来 → 下次切换从最新位置开始）。
          */
         const val ANCHOR_RETENTION_MS = 2_000L
+        const val TTS_CONTENT_LOAD_TIMEOUT_MS = 10_000L
     }
 
     fun setReaderBrightness(value: Float) {
@@ -811,8 +951,13 @@ class ReaderViewModel @Inject constructor(
         highlight.relocateChapterAnchors(chapterIndex, textIndex)
         bookmark.relocateChapterAnchors(chapterIndex, textIndex)
     }
-    fun saveProgressNow() = progress.saveProgressNow()
-    suspend fun saveProgressNowAndWait() = progress.saveProgressNowAndWait()
+    fun saveProgressNow() = viewModelScope.launch(Dispatchers.IO) { saveProgressNowAndWait() }
+    suspend fun saveProgressNowAndWait() {
+        progress.saveProgressNowAndWait()
+        // 离开或切到后台时补传章内位置；只按切章节流会把最后读到的页漏掉。
+        val current = chapter.book.value ?: return
+        bookRepo.getProgress(current.id)?.let { progressSync.scheduleUpload(current, it, force = true) }
+    }
 
     fun nextChapter() = navigation.nextChapter()
 
@@ -852,6 +997,35 @@ class ReaderViewModel @Inject constructor(
         }
         return ok
     }
+    private var consumedHostRestoreToken = 0L
+
+    internal fun captureHostRestoreTarget(): ReaderHostRestoreTarget? {
+        if (chapter.loading.value || !progress.initialLoadComplete) return null
+        val visible = progress.visiblePage.value
+        if (visible.chapterIndex !in chapter.chapters.value.indices) return null
+        return captureReaderHostRestoreTarget(
+            chapter.renderedChapter.value,
+            consumedHostRestoreToken,
+            visible,
+            progress.scrollProgress.value,
+        )
+    }
+
+    internal fun prepareVerticalChapter() {
+        val index = chapter.currentChapterIndex.value
+        if (chapter.loading.value || chapter.renderedChapter.value.index == index) return
+        val visible = progress.visiblePage.value
+        chapter.loadChapter(index,
+            restoreProgress = progress.scrollProgress.value,
+            restoreChapterPosition = if (visible.chapterIndex == index) visible.chapterPosition else 0,
+            restoreAnchorSnippet = if (visible.chapterIndex == index) visible.anchorSnippet else "")
+    }
+
+    internal fun onHostProgressRestored(token: Long) {
+        consumedHostRestoreToken = token
+        clearNavigateDirection()
+    }
+
     fun clearNavigateDirection() { sharedState.commitNavigateDirection(0, "ui clear") }
     fun openNextLinkedBook() = navigation.openNextLinkedBook()
     fun dismissNextBookPrompt() = navigation.dismissNextBookPrompt()
@@ -996,17 +1170,10 @@ class ReaderViewModel @Inject constructor(
     }
 
     fun readAloudFromPosition(chapterPosition: Int) {
-        val positions = readAloudParagraphPositions
-        tts.readAloudFrom(
-            displayedContent = chapter.chapterContent.value.cleanContentForTts(),
-            bookTitle = chapter.book.value?.title ?: "",
-            chapterTitle = chapter.chapters.value.getOrNull(chapter.currentChapterIndex.value)?.title ?: "",
-            startChapterPosition = chapterPosition.coerceAtLeast(0),
-            paragraphPositions = positions,
-            bookId = chapter.book.value?.id,
-            chapterIndex = chapter.currentChapterIndex.value,
-            onChapterFinished = { _readAloudPageTurn.tryEmit(1) },
-        )
+        // Use the same current-chapter recovery path as the panel's play
+        // button. Selection actions can arrive during the initial chapter load
+        // as well, and must not send an empty LoadAndPlay command.
+        startTtsForCurrentChapter(chapterPosition.coerceAtLeast(0))
         _isTtsPanelVisible.value = true
     }
 
@@ -1150,6 +1317,7 @@ class ReaderViewModel @Inject constructor(
     }
 
     override fun onCleared() {
+        ttsContentLoadJob?.cancel()
         super.onCleared()
         progress.stop()
         tts.shutdown()
@@ -1171,4 +1339,5 @@ class ReaderViewModel @Inject constructor(
             WidgetUpdater.refresh(context)
         }
     }
+
 }

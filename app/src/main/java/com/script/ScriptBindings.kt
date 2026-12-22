@@ -8,8 +8,9 @@ import com.script.rhino.RhinoScriptEngine
 /**
  * JS bindings 容器 — 持有注入到 Rhino 脚本执行上下文的变量。
  *
- * 与参照实现对齐：prototype 指向 [RhinoScriptEngine] 单例的 [com.script.rhino.RhinoTopLevel]，
- * 而非 [Context.initStandardObjects]。
+ * 构造时先挂到引擎的 [com.script.rhino.RhinoTopLevel]，以便 Java 值在注入阶段有完整的
+ * Rhino host scope；[RhinoScriptEngine.getRuntimeScope] 在实际执行前会替换为本次请求的
+ * 独立 top level，避免 jsLib 修改标准对象原型后污染其他书源。
  *
  * [RhinoTopLevel] 继承自 [org.mozilla.javascript.ImporterTopLevel]，内置
  * `importClass` / `importPackage` 等全局函数，书源 JS 里写
@@ -22,9 +23,9 @@ class ScriptBindings : NativeObject() {
 
     companion object {
         /**
-         * 所有 ScriptBindings 实例共享同一个 prototype — [RhinoScriptEngine.topLevel]。
-         * 与参照实现行为一致：RhinoTopLevel 继承 ImporterTopLevel，
-         * 提供 importClass / importPackage 等 JS 全局函数。
+         * 注入阶段使用的默认 prototype。实际脚本 scope 会由引擎换成独立的
+         * RhinoTopLevel；该默认值只保证构造和 Java 值转换时具备
+         * importClass / importPackage 等 host helper。
          */
         private val rhinoTopLevel: ScriptableObject by lazy {
             val cx = Context.enter()

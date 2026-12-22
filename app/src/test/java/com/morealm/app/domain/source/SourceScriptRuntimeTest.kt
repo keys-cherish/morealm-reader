@@ -3,6 +3,8 @@ package com.morealm.app.domain.source
 import android.app.Application
 import com.script.ScriptBindings
 import com.script.rhino.RhinoScriptEngine
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -35,6 +37,19 @@ class SourceScriptRuntimeTest {
         assertEquals(1.0, (RhinoScriptEngine.eval("next()", second) as Number).toDouble(), 0.0)
     }
 
+    @Test fun `mutable standard prototypes do not leak between request scopes`() {
+        val runtime = SourceScriptRuntime { _, _ -> error("unexpected download") }
+        val first = runtime.createScope(ScriptBindings(), "Object.prototype.moRealmIsolationProbe = 'first';")
+        try {
+            val second = runtime.createScope(ScriptBindings(), "")
+            assertEquals("undefined", RhinoScriptEngine.eval("typeof ({}).moRealmIsolationProbe", second))
+            assertEquals("function", RhinoScriptEngine.eval("typeof importClass", second))
+        } finally {
+            // Keep the JVM test process clean even when the assertion fails on an old engine.
+            RhinoScriptEngine.eval("delete Object.prototype.moRealmIsolationProbe", first)
+        }
+    }
+
     @Test fun `download errors retain their cause and are never executed as JavaScript`() {
         val failure = IllegalStateException("HTTP 503")
         val runtime = SourceScriptRuntime { _, _ -> throw failure }
@@ -43,6 +58,20 @@ class SourceScriptRuntimeTest {
             fail("Expected download failure")
         } catch (actual: IllegalStateException) {
             assertSame(failure, actual)
+        }
+    }
+
+    @Test fun `cancelled execution context stops compiled library before it runs`() {
+        val runtime = SourceScriptRuntime { _, _ -> error("unexpected download") }
+        val job = Job().apply { cancel() }
+
+        try {
+            runtime.createScope(ScriptBindings(), "var shouldNotRun = true;", job)
+            fail("Expected cancellation")
+        } catch (_: CancellationException) {
+            // The Job reaches RhinoContext through the compiled-script path.
+        } finally {
+            job.cancel()
         }
     }
 }

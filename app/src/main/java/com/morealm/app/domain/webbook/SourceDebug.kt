@@ -1,25 +1,16 @@
 package com.morealm.app.domain.webbook
 
-import com.morealm.app.domain.analyzeRule.AnalyzeRule
-import com.morealm.app.domain.analyzeRule.AnalyzeRule.Companion.setCoroutineContext
-import com.morealm.app.domain.analyzeRule.AnalyzeUrl
-import com.morealm.app.domain.analyzeRule.RuleData
 import com.morealm.app.domain.entity.BookSource
 import com.morealm.app.domain.entity.SearchBook
 import com.morealm.app.domain.http.StrResponse
-import com.morealm.app.core.log.AppLog
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.coroutineContext
 
-/**
- * 书源调试器 — 逐步执行书源规则，返回每步的中间结果
- *
- * 用于开发者/高级用户调试书源规则是否正确。
- * 每一步（搜索→详情→目录→正文）都返回原始响应和解析结果。
- */
+/** Diagnostics are a projection of real source operations, never a second parser. */
 object SourceDebug {
-
     data class DebugStep(
         val name: String,
         val url: String = "",
@@ -30,196 +21,152 @@ object SourceDebug {
         val timeMs: Long = 0,
     )
 
-    /**
-     * 完整调试流程：搜索 → 详情 → 目录 → 正文
-     * @param onStep 每完成一步的回调（实时输出）
-     */
+    private data class Stage<T>(val step: DebugStep, val value: T? = null)
+
     suspend fun debug(
         source: BookSource,
         keyword: String,
         onStep: (DebugStep) -> Unit = {},
+    ): List<DebugStep> = debug(source, keyword, DefaultSourceWorkflow, onStep)
+
+    internal suspend fun debug(
+        source: BookSource,
+        keyword: String,
+        workflow: SourceWorkflow,
+        onStep: (DebugStep) -> Unit = {},
     ): List<DebugStep> = withContext(Dispatchers.IO) {
         val steps = mutableListOf<DebugStep>()
-
-        // Step 1: 搜索
-        val searchStep = debugSearch(source, keyword)
-        steps.add(searchStep)
-        onStep(searchStep)
-        if (!searchStep.success) return@withContext steps
-
-        // 从搜索结果提取第一本书的URL
-        val bookUrl = extractFirstBookUrl(searchStep.parsedResult)
-        if (bookUrl.isNullOrBlank()) {
-            val noUrl = DebugStep("详情", error = "搜索结果中未找到书籍URL", success = false)
-            steps.add(noUrl)
-            onStep(noUrl)
-            return@withContext steps
+        val executionContext = coroutineContext
+        fun publish(step: DebugStep) {
+            executionContext.ensureActive()
+            steps += step
+            onStep(step)
         }
 
-        // Step 2: 详情
-        val infoStep = debugBookInfo(source, bookUrl)
-        steps.add(infoStep)
-        onStep(infoStep)
-        if (!infoStep.success) return@withContext steps
-
-        // 从详情结果提取目录URL
-        val tocUrl = extractTocUrl(infoStep.parsedResult) ?: bookUrl
-
-        // Step 3: 目录
-        val tocStep = debugToc(source, bookUrl, tocUrl)
-        steps.add(tocStep)
-        onStep(tocStep)
-        if (!tocStep.success) return@withContext steps
-
-        // 从目录结果提取第一章URL
-        val chapterUrl = extractFirstChapterUrl(tocStep.parsedResult)
-        if (chapterUrl.isNullOrBlank()) {
-            val noCh = DebugStep("正文", error = "目录中未找到章节URL", success = false)
-            steps.add(noCh)
-            onStep(noCh)
-            return@withContext steps
-        }
-
-        // Step 4: 正文
-        val contentStep = debugContent(source, chapterUrl)
-        steps.add(contentStep)
-        onStep(contentStep)
-
+        val search = search(source, keyword, workflow)
+        publish(search.step)
+        val first = search.value?.firstOrNull() ?: return@withContext steps
+        val info = info(source, first, workflow)
+        publish(info.step)
+        val book = info.value ?: return@withContext steps
+        val toc = toc(source, book, workflow)
+        publish(toc.step)
+        val chapter = toc.value?.firstReadableChapter(book.bookUrl) ?: return@withContext steps
+        publish(content(source, book, chapter, workflow).step)
         steps
     }
 
-    /**
-     * 调试搜索步骤
-     */
-    suspend fun debugSearch(source: BookSource, keyword: String): DebugStep {
-        val start = System.currentTimeMillis()
-        return try {
-            val searchUrl = source.searchUrl
-            if (searchUrl.isNullOrBlank()) {
-                return DebugStep("搜索", error = "searchUrl为空", success = false)
+    suspend fun debugSearch(source: BookSource, keyword: String): DebugStep =
+        search(source, keyword, DefaultSourceWorkflow).step
+
+    suspend fun debugBookInfo(source: BookSource, bookUrl: String): DebugStep =
+        info(source, SearchBook(bookUrl = bookUrl, origin = source.bookSourceUrl), DefaultSourceWorkflow).step
+
+    suspend fun debugToc(source: BookSource, bookUrl: String, tocUrl: String): DebugStep =
+        toc(source, SearchBook(bookUrl = bookUrl, tocUrl = tocUrl, origin = source.bookSourceUrl), DefaultSourceWorkflow).step
+
+    suspend fun debugContent(source: BookSource, chapterUrl: String): DebugStep =
+        content(
+            source,
+            SearchBook(bookUrl = chapterUrl, origin = source.bookSourceUrl),
+            com.morealm.app.domain.entity.BookChapter(
+                id = chapterUrl,
+                bookId = chapterUrl,
+                index = 0,
+                title = "",
+                url = chapterUrl,
+            ),
+            DefaultSourceWorkflow,
+        ).step
+
+    private suspend fun search(source: BookSource, keyword: String, workflow: SourceWorkflow): Stage<List<SearchBook>> {
+        var response: StrResponse? = null
+        val result = stage("搜索", source.searchUrl.orEmpty(), { books: List<SearchBook> ->
+            books.joinToString("\n") { "《${it.name}》 ${it.author} | ${it.bookUrl}" }
+        }) {
+            workflow.search(source, keyword) { response = it }.also { books ->
+                check(books.isNotEmpty()) { "搜索无结果" }
+                check(books.first().bookUrl.isNotBlank()) { "搜索结果中未找到书籍URL" }
             }
-
-            val ruleData = RuleData()
-            val analyzeUrl = AnalyzeUrl(
-                mUrl = searchUrl, key = keyword, page = 1,
-                baseUrl = source.bookSourceUrl, source = source,
-                ruleData = ruleData, coroutineContext = coroutineContext,
-            )
-            val res = analyzeUrl.getStrResponseAwait()
-            val rawBody = res.body?.take(2000) ?: "(empty)"
-
-            val books = BookList.analyzeBookList(
-                bookSource = source, ruleData = ruleData, analyzeUrl = analyzeUrl,
-                baseUrl = res.url, body = res.body, isSearch = true,
-            )
-
-            val parsed = books.joinToString("\n") { "《${it.name}》 ${it.author} | ${it.bookUrl}" }
-            DebugStep(
-                "搜索", url = analyzeUrl.url,
-                rawResponse = rawBody, parsedResult = parsed,
-                timeMs = System.currentTimeMillis() - start,
-            )
-        } catch (e: Exception) {
-            DebugStep("搜索", error = e.message?.take(200), success = false,
-                timeMs = System.currentTimeMillis() - start)
         }
+        return result.copy(step = result.step.copy(
+            url = response?.url ?: result.step.url,
+            rawResponse = response?.body.orEmpty().take(2000),
+        ))
     }
 
-    /**
-     * 调试详情步骤
-     */
-    suspend fun debugBookInfo(source: BookSource, bookUrl: String): DebugStep {
-        val start = System.currentTimeMillis()
-        return try {
-            val analyzeUrl = AnalyzeUrl(
-                mUrl = bookUrl, baseUrl = source.bookSourceUrl,
-                source = source, coroutineContext = coroutineContext,
-            )
-            val res = analyzeUrl.getStrResponseAwait()
-            val rawBody = res.body?.take(2000) ?: "(empty)"
-
-            val searchBook = SearchBook()
-            searchBook.bookUrl = bookUrl
-            searchBook.origin = source.bookSourceUrl
-            BookInfo.analyzeBookInfo(source, searchBook, bookUrl, res.url, res.body)
-
-            val parsed = buildString {
-                appendLine("书名: ${searchBook.name}")
-                appendLine("作者: ${searchBook.author}")
-                appendLine("简介: ${searchBook.intro?.take(100)}")
-                appendLine("封面: ${searchBook.coverUrl}")
-                appendLine("目录URL: ${searchBook.tocUrl}")
+    private suspend fun info(source: BookSource, book: SearchBook, workflow: SourceWorkflow): Stage<SearchBook> {
+        var response: StrResponse? = null
+        val result = stage("详情", book.bookUrl, { value: SearchBook ->
+            buildString {
+                appendLine("书名: ${value.name}")
+                appendLine("作者: ${value.author}")
+                appendLine("简介: ${value.intro?.take(100)}")
+                appendLine("封面: ${value.coverUrl}")
+                appendLine("目录URL: ${value.tocUrl}")
             }
-            DebugStep(
-                "详情", url = bookUrl,
-                rawResponse = rawBody, parsedResult = parsed,
-                timeMs = System.currentTimeMillis() - start,
-            )
-        } catch (e: Exception) {
-            DebugStep("详情", url = bookUrl, error = e.message?.take(200), success = false,
-                timeMs = System.currentTimeMillis() - start)
-        }
+        }) { workflow.info(source, book) { response = it } }
+        return result.copy(step = result.step.copy(
+            url = response?.url ?: result.step.url,
+            rawResponse = response?.body.orEmpty().take(2000),
+        ))
     }
 
-    /**
-     * 调试目录步骤
-     */
-    suspend fun debugToc(source: BookSource, bookUrl: String, tocUrl: String): DebugStep {
-        val start = System.currentTimeMillis()
-        return try {
-            val chapters = WebBook.getChapterListAwait(source, bookUrl, tocUrl)
-            val parsed = buildString {
+    private suspend fun toc(source: BookSource, book: SearchBook, workflow: SourceWorkflow): Stage<List<ChapterResult>> {
+        var response: StrResponse? = null
+        val result = stage("目录", book.tocUrl.ifBlank { book.bookUrl }, { chapters: List<ChapterResult> ->
+            buildString {
                 appendLine("共 ${chapters.size} 章")
-                chapters.take(10).forEachIndexed { i, ch ->
-                    appendLine("${i + 1}. ${ch.title} | ${ch.url}")
+                chapters.take(10).forEachIndexed { i, chapter ->
+                    appendLine("${i + 1}. ${chapter.title} | ${chapter.url}")
                 }
                 if (chapters.size > 10) appendLine("... (省略 ${chapters.size - 10} 章)")
             }
-            DebugStep(
-                "目录", url = tocUrl, parsedResult = parsed,
-                timeMs = System.currentTimeMillis() - start,
-            )
-        } catch (e: Exception) {
-            DebugStep("目录", url = tocUrl, error = e.message?.take(200), success = false,
-                timeMs = System.currentTimeMillis() - start)
+        }) {
+            workflow.chapters(source, book) { response = it }.also {
+                check(it.firstReadableChapter(book.bookUrl) != null) { "目录中没有可阅读章节" }
+            }
         }
+        return result.copy(step = result.step.copy(
+            url = response?.url ?: result.step.url,
+            rawResponse = response?.body.orEmpty().take(2000),
+        ))
     }
 
-    /**
-     * 调试正文步骤
-     */
-    suspend fun debugContent(source: BookSource, chapterUrl: String): DebugStep {
-        val start = System.currentTimeMillis()
+    private suspend fun content(
+        source: BookSource,
+        book: SearchBook,
+        chapter: com.morealm.app.domain.entity.BookChapter,
+        workflow: SourceWorkflow,
+    ): Stage<String> {
+        var response: StrResponse? = null
+        val result = stage("正文", chapter.url, { value: String -> value.take(1000) }) {
+            workflow.content(source, book, chapter) { response = it }
+                .also { check(it.isNotBlank()) { "正文为空" } }
+        }
+        return result.copy(step = result.step.copy(
+            url = response?.url ?: result.step.url,
+            rawResponse = response?.body.orEmpty().take(2000),
+        ))
+    }
+
+    private suspend fun <T> stage(
+        name: String,
+        url: String,
+        describe: (T) -> String,
+        execute: suspend () -> T,
+    ): Stage<T> {
+        val start = System.nanoTime()
         return try {
-            val content = WebBook.getContentAwait(source, chapterUrl)
-            val preview = content.take(1000)
-            DebugStep(
-                "正文", url = chapterUrl, parsedResult = preview,
-                timeMs = System.currentTimeMillis() - start,
-                success = content.isNotBlank(),
-                error = if (content.isBlank()) "正文为空" else null,
-            )
+            coroutineContext.ensureActive()
+            val value = execute()
+            coroutineContext.ensureActive()
+            Stage(DebugStep(name, url, parsedResult = describe(value), timeMs = (System.nanoTime() - start) / 1_000_000), value)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            DebugStep("正文", url = chapterUrl, error = e.message?.take(200), success = false,
-                timeMs = System.currentTimeMillis() - start)
+            Stage(DebugStep(name, url, success = false, error = e.message?.take(200) ?: e.javaClass.simpleName,
+                timeMs = (System.nanoTime() - start) / 1_000_000))
         }
-    }
-
-    // ── Helpers: 从调试结果中提取URL ──
-
-    private fun extractFirstBookUrl(parsed: String): String? {
-        // 格式: 《书名》 作者 | bookUrl
-        val line = parsed.lines().firstOrNull { it.contains("|") } ?: return null
-        return line.substringAfterLast("|").trim().takeIf { it.isNotBlank() }
-    }
-
-    private fun extractTocUrl(parsed: String): String? {
-        val line = parsed.lines().firstOrNull { it.startsWith("目录URL:") } ?: return null
-        return line.substringAfter("目录URL:").trim().takeIf { it.isNotBlank() && it != "null" }
-    }
-
-    private fun extractFirstChapterUrl(parsed: String): String? {
-        val line = parsed.lines().firstOrNull { it.matches(Regex("^\\d+\\..*\\|.*")) } ?: return null
-        return line.substringAfterLast("|").trim().takeIf { it.isNotBlank() }
     }
 }

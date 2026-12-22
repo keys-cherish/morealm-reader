@@ -12,12 +12,8 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
 import com.morealm.app.ui.reader.renderer.drawBgBitmap
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.asPaddingValues
-import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.navigationBars
-import androidx.compose.foundation.layout.statusBars
+import com.morealm.app.ui.reader.renderer.scroll.readerSafeInsets
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -174,6 +170,8 @@ fun PageLevelReaderHost(
      */
     bgImageUri: String = "",
     restoreToken: Long = 0L,
+    /** 恢复请求所属章节，与实时可见章号分离，防止跨章后重建宿主串用旧坐标。 */
+    restoreChapterIndex: Int = currentChapterIndex,
     /** 跳书签 / 续读 / 搜索定位的目标章内 chapterPosition（cp）。0 = 章首。 */
     initialChapterPosition: Int = 0,
     /** 跳 Slider 拖动 / 同章 in-place seek 的章内进度百分比（0..100）。initialChapterPosition > 0 优先。 */
@@ -332,20 +330,7 @@ fun PageLevelReaderHost(
     // 复用 PAGED_INFO_BAR_LINE_DP 让正文末行紧贴页脚、不留多余空白（对齐参照铺满）。
     val infoBarHeightDp = PAGED_INFO_BAR_LINE_DP.dp
     val infoBarHeightPx = with(density) { infoBarHeightDp.toPx() }.toInt()
-    val statusBarPx = with(density) {
-        WindowInsets.statusBars.asPaddingValues().calculateTopPadding().toPx()
-    }.toInt()
-    val navBarPx = with(density) {
-        WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding().toPx()
-    }.toInt()
-    val cutoutTopPx = with(density) {
-        WindowInsets.displayCutout.asPaddingValues().calculateTopPadding().toPx()
-    }.toInt()
-    val cutoutBottomPx = with(density) {
-        WindowInsets.displayCutout.asPaddingValues().calculateBottomPadding().toPx()
-    }.toInt()
-    val topInsetPx = maxOf(statusBarPx, cutoutTopPx)
-    val bottomInsetPx = maxOf(navBarPx, cutoutBottomPx)
+    val (topInsetPx, bottomInsetPx) = readerSafeInsets(infoBar)
     // 2026-07-07 修复「关时间电量后底部空一截」：预留按「gateInfoSlot 门控后 header/footer
     // 是否真有内容」分别判定（与 PagePaneCanvas.PageInfoBars 绘制同口径）。
     //
@@ -422,6 +407,7 @@ fun PageLevelReaderHost(
         chapterCount = chapterCount,
         contentVersion = contentVersion,
         restoreToken = restoreToken,
+        restoreChapterIndex = restoreChapterIndex,
         onChapterIndexChange = onChapterIndexChange,
         loadChapterContent = loadChapterContent,
         engine = engine,
@@ -431,13 +417,13 @@ fun PageLevelReaderHost(
     val runtimeSession = core.session
 
     // ── 跳书签 / 续读 / 搜索定位 / Slider 拖动 in-place seek ──
-    // 两阶段契约：caller 保证 restoreToken != 0L 时 currentChapter 已是目标章。
+    // 两阶段契约：等待恢复请求指定的章节排版就绪，再恢复该章内位置。
     // 横向 page-level JUMP 算法（与 SCROLL chapter-Y 算法不同）：
     //   - initialChapterPosition > 0 → findColumnAt(cp) 找目标 cp 所在 page → moveToPage
     //   - initialProgress > 0       → targetPageIdx = progress / 100 * pageCount
     // restoreToken 消费幂等：同一 token 只 JUMP 一次。
     var lastConsumedRestoreToken by remember { mutableLongStateOf(0L) }
-    LaunchedEffect(restoreToken, core.state.currentChapter) {
+    LaunchedEffect(restoreToken, restoreChapterIndex, core.state.currentChapter) {
         val curChIdx = core.state.currentChapterIndex
         val layoutChIdx = core.state.currentChapter?.chapterIndex
         val curPgIdx = core.pageFactory.pageIndex
@@ -461,7 +447,7 @@ fun PageLevelReaderHost(
             com.morealm.app.core.log.AppLog.info("PageLevelReaderHost", "JUMP-WAIT layout=null")
             return@LaunchedEffect
         }
-        if (layout.chapterIndex != core.state.currentChapterIndex) {
+        if (layout.chapterIndex != core.state.currentChapterIndex || layout.chapterIndex != restoreChapterIndex) {
             com.morealm.app.core.log.AppLog.info(
                 "PageLevelReaderHost",
                 "JUMP-WAIT layout.chIdx=${layout.chapterIndex} != state.chIdx=${core.state.currentChapterIndex}",
@@ -794,24 +780,7 @@ fun PageLevelReaderHost(
     }
 
     // 宿主层只加载用户主题背景；EPUB section 背景由共享的 page painter 按区域绘制。
-    // BgImageManager LRU 缓存（最多 3 张），同 uri 同尺寸命中。
-    val effectiveBgUri = bgImageUri
-    val bgEntry = remember(effectiveBgUri, viewWidth, viewHeight) {
-        if (effectiveBgUri.isNotEmpty() && viewWidth > 0 && viewHeight > 0) {
-            val t0 = System.currentTimeMillis()
-            val entry = com.morealm.app.domain.render.BgImageManager.getBgBitmap(
-                context, effectiveBgUri, viewWidth, viewHeight,
-            )
-            val dt = System.currentTimeMillis() - t0
-            com.morealm.app.core.log.AppLog.info(
-                "PageLvlHost/Bg",
-                "load bg src='${effectiveBgUri.take(80)}' viewW=$viewWidth viewH=$viewHeight " +
-                    "cost=${dt}ms result=${if (entry?.bitmap != null) "OK (${entry.bitmap.width}x${entry.bitmap.height})" else "NULL"}",
-            )
-            entry
-        } else null
-    }
-    val bgBitmap = bgEntry?.bitmap
+    val bgBitmap = com.morealm.app.ui.reader.rememberReaderBackground(bgImageUri, viewWidth, viewHeight)?.bitmap
     // bgBitmap != null 时 Transition 用透明背景，让底层 Box Canvas 画的 bgBitmap 透出来；
     // 否则用 bgColorArgb 纯色 (跟历史行为一致)。修「page-level 翻页模式 (NONE/SLIDE/COVER)
     // 章节级背景图不显示」historical bug — Transition 内部 Modifier.fillMaxSize().background
@@ -1069,12 +1038,8 @@ fun PageLevelReaderHost(
             // 为每个可见 page（prev/cur/next/nextPlus）按其所属章 layout 现算标题 + 章内进度，
             // 配全局电量/时间组装 spec，交给 PagePaneCanvas 画在该 page 内（随页 placeRelative 滑动）。
             // infoBar==null（纯净模式）或 EMPTY_PAGE 占位（chapterIndex<0）→ 返 null 不画。
-            val infoStatusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
-            val infoCutoutTop = WindowInsets.displayCutout.asPaddingValues().calculateTopPadding()
-            val infoCutoutBottom = WindowInsets.displayCutout.asPaddingValues().calculateBottomPadding()
-            val infoNavBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-            val infoTopInsetDp = if (infoStatusBarTop.value >= infoCutoutTop.value) infoStatusBarTop else infoCutoutTop
-            val infoBottomInsetDp = if (infoNavBarBottom.value >= infoCutoutBottom.value) infoNavBarBottom else infoCutoutBottom
+            val infoTopInsetDp = with(density) { topInsetPx.toDp() }
+            val infoBottomInsetDp = with(density) { bottomInsetPx.toDp() }
             // 底部圆角让位：footer 左右额外内缩，避免全面屏 R 角裁切角落电量 / 时间。
             val infoCornerInsetDp = rememberBottomCornerInsetDp(
                 existingHorizontalDp = (infoBar?.paddingHorizontal ?: 0).dp,

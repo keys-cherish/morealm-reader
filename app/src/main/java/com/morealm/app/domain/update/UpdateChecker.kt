@@ -22,7 +22,7 @@ import java.util.concurrent.TimeUnit
  *   1. **主源**：jsdelivr CDN 拉仓库根 [MANIFEST_URL]。
  *      - 全球 CDN 加速 + 永不限流；缓存 12h（jsdelivr 默认），App 拉取 < 200ms
  *      - manifest 自带 [Pan123Info] 字段，UpdateDialog 能直接拿到 123 网盘备用下载入口
- *      - 维护成本：发版后需要改根 [update.json](../../../../../../../../update.json) 并 push 到 main
+ *      - 维护成本：发版后更新根目录 update.json 并推送到 dev
  *
  *   2. **备源**：[GITHUB_API_URL_TEMPLATE] GitHub Releases API。
  *      - 仅在主源彻底拉不到（jsdelivr 全球宕机 / 用户 DNS 污染）时回退
@@ -173,12 +173,8 @@ class UpdateChecker(
         const val DEFAULT_OWNER = "keys-cherish"
         const val DEFAULT_REPO = "morealm-reader"
 
-        /**
-         * jsdelivr CDN 拉 GitHub raw 的格式。`@main` 锁定主分支。
-         * 缓存约 12h（jsdelivr 边缘节点）；推 main 后想立即生效可以临时切到
-         * 带 commit hash 的 URL（如 `@1060080`），但常规版本以 `@main` 即可。
-         */
-        const val MANIFEST_URL_TEMPLATE = "https://cdn.jsdelivr.net/gh/%s/%s@main/update.json"
+        /** 发布清单固定读取 dev。旧 main 保留最后一次稳定版本，不再写入。 */
+        const val MANIFEST_URL_TEMPLATE = "https://cdn.jsdelivr.net/gh/%s/%s@dev/update.json"
 
         const val GITHUB_API_URL_TEMPLATE = "https://api.github.com/repos/%s/%s/releases/latest"
 
@@ -213,8 +209,7 @@ internal data class GithubRelease(
  * 维护规则：
  *   1. 每次发版前更新 [latestVersion] / [tagName] / [title] / [body] / [githubUrl]
  *   2. 上传 APK 到 123 网盘后把 share URL 填到 [Pan123Info.shareUrl]
- *   3. commit + push 到 main，jsdelivr CDN 12h 内缓存自动刷新
- *   4. 想强制立即生效：把代码里的 `@main` 临时改成 `@<commit-hash>`，发布后改回
+ *   3. commit + push 到 dev，等待 jsDelivr CDN 缓存刷新
  */
 @Serializable
 internal data class UpdateManifest(
