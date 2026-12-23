@@ -138,6 +138,7 @@ private class VerticalEpubView(context: Context, private val bookUri: Uri) : Fra
     var onRestored: () -> Unit = {}
     var onPosition: (Int, Int, Int, String) -> Unit = { _, _, _, _ -> }
     private var renderKey: Any? = null
+    private var documentDirectory = ""
     private var version = ""
     private var mode = PageAnimType.NONE
     private var rightToLeft = true
@@ -197,8 +198,14 @@ private class VerticalEpubView(context: Context, private val bookUri: Uri) : Fra
 
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest): Boolean {
                 val uri = request.url
-                if (uri.host == "epub.morealm.invalid") onLink(uri.toString().removePrefix(EpubVerticalDocument.ORIGIN + "/"))
-                else if (uri.scheme == "https" || uri.scheme == "http") onLink(uri.toString())
+                if (uri.host == "epub.morealm.invalid") {
+                    // ReaderLinkHandler resolves links against chapter.url. WebView already
+                    // resolved them once: convert back to a relative path before dispatch.
+                    val path = uri.encodedPath.orEmpty().trimStart('/')
+                    val relative = if (path.startsWith(documentDirectory)) path.removePrefix(documentDirectory)
+                        else "../".repeat(documentDirectory.count { it == '/' }) + path
+                    onLink(relative + (uri.encodedFragment?.let { "#$it" } ?: ""))
+                } else if (uri.scheme == "https" || uri.scheme == "http") onLink(uri.toString())
                 return true
             }
         }
@@ -276,6 +283,9 @@ private class VerticalEpubView(context: Context, private val bookUri: Uri) : Fra
         animation: PageAnimType, font: String, background: String, color: Int) {
         if (renderKey == key || closed) return
         if (ready) snapshot()?.let { veil.setImageBitmap(it); veil.visibility = VISIBLE }
+        documentDirectory = Uri.parse(document.baseUrl).encodedPath.orEmpty().trimStart('/').let {
+            it.take(it.lastIndexOf('/') + 1)
+        }
         renderKey = key; mode = animation; token = restoreToken; ready = false
         rightToLeft = config.optString("direction") == "vertical-rl"
         snapshotVersion++; preparing = false; snapshots.clear(); curl.visibility = GONE

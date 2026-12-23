@@ -402,7 +402,7 @@ object EpubParser {
      * 用 epub-core 判定漫画。算法与 [isComicByResources] 完全一致，只是数据源换成
      * [com.morealm.epub.opf.ManifestItem] + [com.morealm.epub.EpubBook.resourceSize]。
      */
-    private fun isComicViaCore(book: com.morealm.epub.EpubBook): Boolean {
+    internal fun isComicViaCore(book: com.morealm.epub.EpubBook): Boolean {
         // Level 1: rendition:layout = pre-paginated
         if (book.rendition.layout == com.morealm.epub.opf.RenditionLayout.PrePaginated) {
             AppLog.info("EpubParser", "detectIsComic → Comic (rendition.layout=pre-paginated)")
@@ -413,17 +413,23 @@ object EpubParser {
         var nImg = 0
         var nHtml = 0
         var htmlTotalBytes = 0L
+        val documentSizes = HashMap<String, Long>()
         for (item in book.opfPackage.manifest) {
             val mt = item.mediaType
             when {
                 mt.startsWith("image/") -> nImg++
                 isDocumentMediaType(mt) -> {
                     nHtml++
-                    htmlTotalBytes += (book.resourceSize(item.href) ?: 0L).coerceAtLeast(0L)
+                    val size = (book.resourceSize(item.href) ?: 0L).coerceAtLeast(0L)
+                    htmlTotalBytes += size
+                    if (!item.hasProperty("nav")) documentSizes[item.href] = size
                 }
             }
         }
-        return classifyByStructure(nHtml, nImg, htmlTotalBytes)
+        if (!classifyByStructure(nHtml, nImg, htmlTotalBytes)) return false
+        // A short illustrated novel can have as many illustrations as documents. A false
+        // positive here routes it to the image-only reader, losing every paragraph.
+        return !EpubProseProbe.hasNarrative(book, documentSizes)
     }
 
     data class ImportBundle(
@@ -433,14 +439,8 @@ object EpubParser {
     )
 
     /**
-     * 判定 EPUB 是否为漫画。算法：图片资源字节占比（图片 / (图片+xhtml/html)）≥ 0.8。
-     *
-     * 与 MOBI 漫画判定（[ComicBookDetector.detectMobi]）算法一致 —— 按字节比例而非数量比例。
-     * 字节比例对「文字 + 少量大插图」「漫画 + 少量纯文字章节」两类边界 case 都更准。
-     *
-     * 性能：复用 [withEpubBook] 拿到 lazy 解析的 EpubBook 实例，遍历 resources 只读
-     * mediaType + LazyResource.cachedSize（来自 ZIP central directory，**无需解压字节**）。
-     * 50MB 漫画 EPUB 整个调用通常 < 200ms。
+     * 固定版面优先；其余 EPUB 先按资源结构筛选，再对漫画候选抽样检查正文。
+     * 导入和已有书籍复核必须走同一判据。
      */
     fun detectIsComic(context: Context, uri: Uri): Boolean {
         return EpubCoreBridge.withCoreBook(context, uri) { book -> isComicViaCore(book) } ?: false
@@ -458,7 +458,7 @@ object EpubParser {
      * N_html << N_img，每图均摊 html 字节量极少（全是 `<img>` 标签没文字）。
      * 命中条件：`N_html < N_img && htmlTotalBytes/N_img < TINY_HTML_PER_IMG_THRESHOLD`
      *
-     * **样本量保护**：`N_img < MIN_COMIC_IMAGE_COUNT (10)` 直接判 Novel —— 文字小说
+     * **样本量保护**：`N_img < MIN_COMIC_IMAGE_COUNT` 直接判 Novel —— 文字小说
      * 带几张彩页不应误判漫画。「某轻小说 N_img=15、N_html=200+」属于这种 case：
      * 指纹 1 ratio=13 不在范围、指纹 2 N_html>N_img → fall-through 判 Novel ✓
      */
@@ -756,7 +756,7 @@ object EpubParser {
      * "Text/cover.xhtml"（OPF 相对，标准 EPUB 行为）。两者直接平移会让老路径
      * 失配。统一用 ZIP 绝对路径绕开 legacy upstream lib 这个特性差异。
      */
-    private fun buildChapterListViaCore(
+    internal fun buildChapterListViaCore(
         bookId: String,
         book: com.morealm.epub.EpubBook,
     ): List<BookChapter> {
@@ -782,8 +782,9 @@ object EpubParser {
         } else {
             parseFirstPagesViaCore(bookId, book, toc, opfDir, chapters)
             parseTocRefsViaCore(bookId, toc, opfDir, chapters)
-            chapters.forEachIndexed { i, ch ->
-                chapters[i] = ch.copy(id = "${bookId}_$i", index = i)
+            val ordered = EpubPrintedContents.supplement(book, chapters)
+            return ordered.mapIndexed { i, ch ->
+                ch.copy(id = "${bookId}_$i", index = i, nextUrl = ordered.getOrNull(i + 1)?.url)
             }
         }
 
