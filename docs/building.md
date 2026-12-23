@@ -44,6 +44,7 @@ Windows 使用 `gradlew.bat`。也可设置 `EPUB_LIB_DIR` 环境变量。
 ```
 
 Debug 输出为 `app/build/outputs/apk/debug/app-debug.apk`。
+安装后可按更新说明[自动生成实际页面效果图](../scripts/release-story.md)，或先运行 `python3 scripts/release_story.py --plan` 预览场景。
 Release 签名按 [release-setup.md](release-setup.md) 配置。
 
 GitHub Actions 继续使用 `SIBLING_DEPLOY_KEY` 和 `SIBLING_GIT_URL` 两项 secrets；

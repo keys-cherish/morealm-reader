@@ -14,7 +14,7 @@ PASSAGES = [
 ]
 
 
-def make_book(path, chapters, resources=None, nonce=""):
+def make_book(path, chapters, resources=None, nonce="", css=""):
     identifier = "urn:morealm:reader-lab:" + nonce
     items = ['<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>']
     spine, nav = [], []
@@ -25,7 +25,8 @@ def make_book(path, chapters, resources=None, nonce=""):
             items.append(f'<item id="c{i}" href="c{i}.xhtml" media-type="application/xhtml+xml"/>')
             spine.append(f'<itemref idref="c{i}"/>')
             nav.append(f'<li><a href="c{i}.xhtml">{escape(title)}</a></li>')
-            z.writestr(f"c{i}.xhtml", f'<html xmlns="http://www.w3.org/1999/xhtml"><head><title>{escape(title)}</title></head><body>{body}</body></html>')
+            style = f'<style type="text/css">{escape(css)}</style>' if css else ''
+            z.writestr(f"c{i}.xhtml", f'<html xmlns="http://www.w3.org/1999/xhtml"><head><title>{escape(title)}</title>{style}</head><body>{body}</body></html>')
         for i, (name, (mime, data)) in enumerate((resources or {}).items()):
             items.append(f'<item id="a{i}" href="{name}" media-type="{mime}"/>')
             z.writestr(name, data)
